@@ -130,6 +130,21 @@ P0 之后只做了 P1 的第一步，范围是搜索增量/建议历史/豆瓣�
 |构建门禁|fmt / clippy `-D warnings` / 49 单测 + 2 集成测试 / release 构建全绿|本地实测|
 |未验证|真实鼠标 hover/leave、长于 1 小时媒体、竖屏/极窄窗、Linux/多屏/DPI；缩略图本轮未做|截图是演示模式；缩略图接入点已保留|
 
+## 2026-11-30 P1 第六批（播放器版式重做）
+
+|项目|状态|证据|
+|---|---|---|
+|版本与包|moontv-native 0.8.0；便携包 `moontv-native-0.8.0-windows-x64-portable.zip` + SHA256（README/BUILD/media/exe 均在包内）|`apps/desktop-nsh/dist/`（不入库）|
+|控制条|单行：左播放/下一集，中时间/进度/总时长，右音量/倍速/选集/换源/全屏；时间两端、单行|`src/ui/player.rs`、截图 41|
+|自动隐藏|播放中静止 2.8s 隐藏顶部/底部；鼠标移动/按键恢复；暂停常显；覆盖层不改变视频布局|`src/ui/player.rs`、截图 44|
+|单击/双击|视频单击延迟 220ms 播放暂停，双击取消单次并全屏；`PressEvent.clicks`|`src/ui/player.rs`|
+|抽屉|右侧滑入、底边 100px 不挡进度、Esc/关闭按钮退出；保留切源/源记忆/备用源|`src/ui/player.rs`、截图 43|
+|倍速浮层|当前倍速按钮 + 浮层选择 0.5–2×，带关闭按钮/选中关闭|`src/ui/player.rs`、截图 42|
+|竖屏紧凑条|9:16 列保持，compact 控制条更小间距/时间宽度，隐藏独立换源按钮|`src/ui/player.rs`、截图 45|
+|键盘|空格/←→ 5s/Shift+←→ 30s/F/Esc/[ ]/↑↓音量，输入隔离沿用|`src/ui/player.rs`|
+|构建门禁|fmt / clippy `-D warnings` / 49 单测 + 2 集成测试 / release 构建全绿|本地实测|
+|未验证|真实鼠标 hover/双击、抽屉滑入观感、真实媒体缓冲/seek、Linux/多屏/DPI；缩略图未做；NSH 0.6.1 无 buffered ranges，已缓冲段未填充|`docs/player-layout-spec.md`、截图 README|
+
 ## README、现有实现与缺失功能的界线
 
 |候选或宣称|实际核对|重构处理|
