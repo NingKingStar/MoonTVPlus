@@ -578,19 +578,22 @@ fn maybe_resume(video: ElementRef, token: u64, progress: &VideoProgress) {
 
 fn maybe_auto_skip_intro(video: ElementRef, progress: &VideoProgress) {
     let settings = state::settings().get();
-    if !settings.auto_skip_intro {
-        return;
-    }
     let p = state::player().get();
-    if p.phase != PlayPhase::Ready || p.intro_skipped {
-        return;
-    }
     let duration = if progress.duration > 0.0 {
         progress.duration as f64
     } else {
         p.duration
     };
     let position = progress.current_time as f64;
+    if settings.intro_seconds > 0.0 && p.phase == PlayPhase::Ready {
+        state::note_intro_probe(position, duration);
+    }
+    if !settings.auto_skip_intro {
+        return;
+    }
+    if p.phase != PlayPhase::Ready || p.intro_skipped {
+        return;
+    }
     let Some(target) = intro_skip_target(duration, settings.intro_seconds) else {
         // A configured window longer than the episode can never apply; say so
         // once instead of silently doing nothing.

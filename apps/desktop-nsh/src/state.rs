@@ -505,6 +505,8 @@ pub struct PlayerState {
     /// Auto-skip intro already fired for this episode/load; manual seeks
     /// back into the intro should not be fought by the setting.
     pub intro_skipped: bool,
+    /// One diagnostic line per load: why the intro window did or did not fire.
+    pub intro_probe_logged: bool,
     /// Sources already tried for this episode after media errors. Reset when
     /// a new episode/source is started manually.
     pub fallback_tried: Vec<String>,
@@ -545,6 +547,7 @@ impl Default for PlayerState {
             muted: false,
             notice: String::new(),
             intro_skipped: false,
+            intro_probe_logged: false,
             fallback_tried: Vec::new(),
             fallback_error: String::new(),
         }
@@ -1099,6 +1102,33 @@ pub fn mark_intro_skipped() {
     // A pending resume must not seek back into the intro after the skip.
     state.resume_done = true;
     state.resume_at = 0.0;
+    player().set(state);
+}
+
+/// Records once per load why the intro window did or did not apply, so a
+/// report of "skip does nothing" can be explained from the log alone.
+pub fn note_intro_probe(position: f64, duration: f64) {
+    let mut state = player().get();
+    if state.intro_probe_logged {
+        return;
+    }
+    state.intro_probe_logged = true;
+    let settings = settings().get();
+    let target = crate::model::intro_skip_target(duration, settings.intro_seconds);
+    logbook::event(
+        "intro_probe",
+        serde_json::json!({
+            "position": position,
+            "duration": duration,
+            "intro": settings.intro_seconds,
+            "auto": settings.auto_skip_intro,
+            "target": target,
+            "in_window": crate::model::in_intro_window(position, duration, settings.intro_seconds),
+            "resume_at": state.resume_at,
+            "resume_done": state.resume_done,
+            "phase": format!("{:?}", state.phase),
+        }),
+    );
     player().set(state);
 }
 
@@ -3438,6 +3468,7 @@ fn start_playback_mode(candidate: &Candidate, index: usize, portrait: bool) {
     state.muted = false;
     state.notice.clear();
     state.intro_skipped = false;
+    state.intro_probe_logged = false;
     state.fallback_tried.clear();
     state.fallback_error.clear();
     player().set(state);
@@ -3485,6 +3516,7 @@ pub fn play_index(index: usize, resume: bool) {
     state.resume_done = false;
     state.notice.clear();
     state.intro_skipped = false;
+    state.intro_probe_logged = false;
     state.fallback_tried.clear();
     state.fallback_error.clear();
     player().set(state);
@@ -3954,6 +3986,7 @@ pub fn retry() {
     state.auto_token += 1;
     state.notice.clear();
     state.intro_skipped = false;
+    state.intro_probe_logged = false;
     state.fallback_tried.clear();
     state.fallback_error.clear();
     // A same URL would leave the native video source untouched; force a
