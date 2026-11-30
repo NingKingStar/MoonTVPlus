@@ -350,9 +350,30 @@ fn topbar(search_ref: ElementRef) -> AnyElement {
                         .text_color(TEXT),
                 )
                 .child(
-                    text(move || state::session().get().account_label())
-                        .text_size(px(10.5))
-                        .text_color(FAINT),
+                    view()
+                        .max_w(px(240.0))
+                        .min_w(px(0.0))
+                        .tooltip(
+                            view()
+                                .max_w(px(560.0))
+                                .p(px(8.0))
+                                .rounded(px(6.0))
+                                .bg(rgb(0x10141b))
+                                .border_1()
+                                .border_color(BORDER)
+                                .child(
+                                    text(move || state::session().get().account_label())
+                                        .text_size(px(11.0))
+                                        .text_color(TEXT),
+                                ),
+                        )
+                        .child(
+                            text(move || state::session().get().account_label())
+                                .text_size(px(10.5))
+                                .text_color(FAINT)
+                                .truncate()
+                                .label(move || state::session().get().account_label()),
+                        ),
                 ),
         )
         .child(search_bar(search_ref))
@@ -388,6 +409,12 @@ fn search_bar(search_ref: ElementRef) -> AnyElement {
                 .placeholder_color(FAINT)
                 .text_size(px(12.5))
                 .value(move || search.get().draft)
+                .on_focus(move || {
+                    if state::route() != Route::Search {
+                        state::go(Route::Search);
+                    }
+                    state::refresh_search_history(false);
+                })
                 .on_change(move |value: &str| state::set_draft(value))
                 .on_submit(move |_: &str| state::run_search()),
         )

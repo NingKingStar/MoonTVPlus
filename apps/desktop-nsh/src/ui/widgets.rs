@@ -468,7 +468,7 @@ pub fn toast_overlay() -> AnyElement {
         };
         view()
             .absolute()
-            .bottom(px(22.0))
+            .top(px(116.0))
             .right(px(22.0))
             .max_w(px(380.0))
             .px(px(14.0))

@@ -145,6 +145,21 @@ P0 之后只做了 P1 的第一步，范围是搜索增量/建议历史/豆瓣�
 |构建门禁|fmt / clippy `-D warnings` / 49 单测 + 2 集成测试 / release 构建全绿|本地实测|
 |未验证|真实鼠标 hover/双击、抽屉滑入观感、真实媒体缓冲/seek、Linux/多屏/DPI；缩略图未做；NSH 0.6.1 无 buffered ranges，已缓冲段未填充|`docs/player-layout-spec.md`、截图 README|
 
+## 2026-11-30 P1 第七批（手测反馈修复）
+
+|项目|状态|证据|
+|---|---|---|
+|版本与包|moontv-native 0.8.1；便携包 `moontv-native-0.8.1-windows-x64-portable.zip` + SHA256|`apps/desktop-nsh/dist/`（不入库）|
+|双击全屏|300ms/8pt 自计时，记录 `video_press` clicks/double/dt/dx/dy；双击取消单击并全屏；单击延迟 320ms|`src/ui/player.rs`|
+|倍速浮层|去掉全屏遮罩，点外部/控制项关闭，Esc/关闭按钮/选中关闭；根 press + `rate_ignore` 防误关|`src/ui/player.rs`|
+|toast|从右下移到右上 header 下方，不再盖控制条/抽屉|`src/ui/widgets.rs`、截图 48|
+|账号截断|顶栏 `max_w(240)` + `truncate` + tooltip/label 全名|`src/ui/shell.rs`、截图 49|
+|搜索|历史置顶；聚焦空输入走历史；200ms 防抖；建议卡常在草稿非空时渲染；↑/↓ 高亮、Enter 选中|`src/state.rs`、`src/ui/pages.rs`、`src/ui/shell.rs`、截图 46–47|
+|续播首屏|先带 trace/poster 进 Player，queue 空、视频不挂载，显示骨架；detail 回来再 `start_playback_mode`|`src/state.rs`、`src/ui/player.rs`|
+|无边框评估|`transparent` 无 WS_THICKFRAME/MAXIMIZEBOX，失缩放/贴边/最大化；`TitleBarStyle::Hidden` 可保留|`docs/player-layout-spec.md`|
+|构建门禁|fmt / clippy `-D warnings` / 49 单测 + 2 集成测试 / release 构建全绿|本地实测|
+|未验证|真实鼠标双击节奏、真实输入法建议、续播骨架到真实媒体、无边框窗口（未启用）、Linux/多屏/DPI|本轮未改服务端/CI/窗口实现|
+
 ## README、现有实现与缺失功能的界线
 
 |候选或宣称|实际核对|重构处理|

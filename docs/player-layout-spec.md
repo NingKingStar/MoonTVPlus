@@ -34,4 +34,14 @@
 - 气泡已有 `ratio * duration` 与 clamp 后的 `left`；
 - 缓冲段可在轨道底层增加一个由真实 buffered ranges 驱动的 `view`，不需要改点击/拖动/时间显示逻辑。
 
+## 无边框窗口评估（本轮不改）
+
+NSH 0.6.1 的 `AppOptions.transparent = true` 会创建 `WS_POPUP | WS_SYSMENU | WS_MINIMIZEBOX` + `WS_EX_NOREDIRECTIONBITMAP` 的窗口：
+
+- **会做**：去掉系统标题栏、边框、系统阴影和 redirection bitmap；内容可透明，`desktop={{ windowDrag: true }}` 可让标记区域拖动窗口。
+- **不会做**：窗口样式没有 `WS_THICKFRAME`/`WS_MAXIMIZEBOX`，因此没有系统边缘缩放、最大化按钮、Aero Snap/贴边和 Snap Layouts；需要自己应答 `WM_NCHITTEST` 的缩放边框、处理最大化/还原与贴边，且透明窗口按合成层绘制，视频子窗口/遮罩/阴影要另验。
+- **另一条路**：NSH 已有 `TitleBarStyle::Hidden`：保留 Windows 的非客户区缩放边框和 Snap，隐藏系统标题栏，由 NSH 画最小化/最大化/关闭并处理 hit-test；适合“无边框观感但保留系统窗口行为”。当前应用没有启用，属于下一轮窗口层改动，不在本轮 UI 修复范围。
+
+结论：若目标是“去掉系统标题栏但保留缩放/贴边/最大化”，优先评估 `TitleBarStyle::Hidden`，不要直接用 `transparent`；若必须 per-pixel 透明/圆角，则要接受自行实现缩放、Snap、阴影和最大化语义的成本。
+
 真实鼠标的 hover、双击间隔、抽屉滑入和不同 DPI 的最终手感仍需用户在真实窗口里验收。

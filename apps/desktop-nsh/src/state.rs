@@ -236,6 +236,7 @@ pub struct SearchState {
     pub history: Vec<String>,
     pub suggestions: Vec<String>,
     pub suggestion_generation: u64,
+    pub suggestion_index: Option<usize>,
     pub history_loaded: bool,
 }
 
@@ -266,6 +267,7 @@ impl Default for SearchState {
             history: Vec::new(),
             suggestions: Vec::new(),
             suggestion_generation: 0,
+            suggestion_index: None,
             history_loaded: false,
         }
     }
@@ -1278,6 +1280,14 @@ const STREAM_IDLE: Duration = Duration::from_secs(28);
 
 pub fn run_search() {
     let mut state = search_state().get();
+    if let Some(index) = state.suggestion_index
+        && let Some(selected) = state.suggestions.get(index).cloned()
+    {
+        state.draft = selected;
+    }
+    state.suggestion_index = None;
+    state.suggestions.clear();
+    state.suggestion_index = None;
     state.generation += 1;
     let generation = state.generation;
     let query = state.draft.trim().to_string();
@@ -1628,6 +1638,7 @@ pub fn cancel_search() {
     state.generation += 1;
     state.suggestion_generation += 1;
     state.suggestions.clear();
+    state.suggestion_index = None;
     if state.phase == LoadPhase::Loading {
         state.phase = if state.works.is_empty() {
             LoadPhase::Idle
@@ -1647,9 +1658,11 @@ pub fn set_draft(value: &str) {
     let mut state = search_state().get();
     state.draft = value.to_string();
     state.suggestion_generation += 1;
+    state.suggestion_index = None;
     let generation = state.suggestion_generation;
     if value.trim().is_empty() {
         state.suggestions.clear();
+        state.suggestion_index = None;
     }
     search_state().set(state);
     let trimmed = value.trim().to_string();
@@ -1663,7 +1676,7 @@ pub fn set_draft(value: &str) {
     let base = session_now.base.clone();
     let token = session_now.token.clone();
     let session_generation = session_now.generation;
-    set_timeout(Duration::from_millis(300), move || {
+    set_timeout(Duration::from_millis(200), move || {
         let current = search_state().get();
         if current.suggestion_generation != generation
             || current.draft.trim() != trimmed
@@ -1694,9 +1707,31 @@ pub fn search_for(keyword: impl Into<String>) {
     let mut state = search_state().get();
     state.draft = keyword;
     state.suggestion_generation += 1;
+    state.suggestion_index = None;
     state.suggestions.clear();
+    state.suggestion_index = None;
     search_state().set(state);
     run_search();
+}
+
+pub fn move_suggestion(delta: i32) {
+    let mut state = search_state().get();
+    if state.suggestions.is_empty() {
+        state.suggestion_index = None;
+        search_state().set(state);
+        return;
+    }
+    let last = state.suggestions.len() - 1;
+    let next = match (state.suggestion_index, delta.signum()) {
+        (Some(index), 1) => (index + 1).min(last),
+        (Some(index), -1) => index.saturating_sub(1),
+        (Some(index), _) => index,
+        (None, 1) => 0,
+        (None, -1) => last,
+        (None, _) => 0,
+    };
+    state.suggestion_index = Some(next);
+    search_state().set(state);
 }
 
 // ----------------------------- search history ---------------------------
@@ -1748,6 +1783,7 @@ fn reset_search_history(profile: &str) {
     state.history = history;
     state.history_loaded = false;
     state.suggestions.clear();
+    state.suggestion_index = None;
     state.suggestion_generation += 1;
     search_state().set(state);
 }
@@ -4216,10 +4252,8 @@ pub fn resume_progress(entry: &ProgressEntry) {
     detail.generation += 1;
     detail.selected_episode = entry.episode_index;
     detail_state().set(detail);
-    // Stay where the user is until the detail arrives: navigating first makes
-    // the player mount with an empty source, which the native video engine
-    // reports as "no asset directory to resolve it from".
-    toast("正在准备继续观看…", ToastTone::Info);
+    // Open the player on the saved poster and a skeleton immediately; the
+    // native video element is mounted only after a non-empty URL arrives.
     let mut player_state = player().get();
     player_state.trace = Some(PlayTrace {
         source: entry.source.clone(),
@@ -4251,11 +4285,16 @@ pub fn resume_progress(entry: &ProgressEntry) {
     player_state.index = 0;
     player_state.auto_in = None;
     player_state.auto_token += 1;
+    player_state.notice = "正在加载剧集…".to_string();
+    player_state.fallback_tried.clear();
+    player_state.fallback_error.clear();
     player().set(player_state);
+    go(Route::Player);
+    let load_token = player().get().load_token;
     spawn_global(async move {
         match api::detail(&base, &token, &entry.source, &entry.id, Some(&candidate)).await {
             Ok(fetched) => {
-                if player().get().load_token == 0 {
+                if player().get().load_token != load_token || route() != Route::Player {
                     return;
                 }
                 let index = entry

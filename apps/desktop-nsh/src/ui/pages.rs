@@ -1675,8 +1675,36 @@ pub fn search_page() -> AnyElement {
     let search = state::search_state();
     let session = state::session();
     let demo_mode = session.get().demo();
+    on_key_with(
+        "down",
+        nsh_core::element::KeyOptions {
+            when: nsh_core::keymap::When::Always,
+            for_focus: true,
+            ..Default::default()
+        },
+        move |_| state::move_suggestion(1),
+    );
+    on_key_with(
+        "up",
+        nsh_core::element::KeyOptions {
+            when: nsh_core::keymap::When::Always,
+            for_focus: true,
+            ..Default::default()
+        },
+        move |_| state::move_suggestion(-1),
+    );
+    let suggestions = dynamic(move || {
+        let state_ = search.get();
+        if state_.draft.trim().is_empty() || state_.suggestions.is_empty() {
+            return view().into_element();
+        }
+        suggestion_card()
+    });
     let content = dynamic(move || {
         let state_ = search.get();
+        if state_.draft.trim().is_empty() && state_.phase != LoadPhase::Loading {
+            return search_idle(demo_mode);
+        }
         match state_.phase {
             LoadPhase::Idle => search_idle(demo_mode),
             LoadPhase::Loading => search_loading(&state_),
@@ -1729,6 +1757,7 @@ pub fn search_page() -> AnyElement {
                     demo_badge_if(demo_mode),
                 ],
             ))
+            .child(suggestions)
             .child(content)
             .into_element(),
     )
@@ -1922,8 +1951,10 @@ fn search_idle(demo_mode: bool) -> AnyElement {
     let works = if demo_mode { demo::works() } else { Vec::new() };
     view()
         .gap(px(16.0))
-        .children((!search.get().suggestions.is_empty()).then(suggestion_card))
-        .children((!search.get().history.is_empty()).then(history_card))
+        .children(
+            (!search.get().history.is_empty() && search.get().draft.trim().is_empty())
+                .then(history_card),
+        )
         .child(
             view()
                 .p(px(20.0))
@@ -2015,8 +2046,40 @@ fn suggestion_card() -> AnyElement {
                     .get()
                     .suggestions
                     .iter()
-                    .map(|value| search_chip(value.clone(), false)),
+                    .enumerate()
+                    .map(|(index, value)| {
+                        suggestion_chip(value.clone(), search.get().suggestion_index == Some(index))
+                    }),
             ),
+        )
+        .into_element()
+}
+
+fn suggestion_chip(label: String, active: bool) -> AnyElement {
+    let action = label.clone();
+    view()
+        .h(px(30.0))
+        .px(px(12.0))
+        .rounded_full()
+        .bg(if active { DEMO_TINT } else { RAISED })
+        .border_1()
+        .border_color(if active {
+            alpha(0xe9b872, 0.55)
+        } else {
+            BORDER
+        })
+        .items_center()
+        .justify_center()
+        .focusable(true)
+        .role(AccessibilityRole::Button)
+        .label(format!("搜索：{label}"))
+        .hover(|s| s.bg(HOVER))
+        .on_press(move || state::search_for(action.clone()))
+        .child(
+            text(label)
+                .text_size(px(11.5))
+                .text_color(if active { ACCENT } else { MUTED })
+                .number_of_lines(1),
         )
         .into_element()
 }

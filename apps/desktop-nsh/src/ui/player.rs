@@ -33,15 +33,20 @@ pub fn PlayerPage() -> impl IntoElement {
     let seek_hover = signal(None::<f32>);
     let seek_dragging = signal(false);
     let rate_open = signal(false);
+    let rate_ignore = signal(false);
     let chrome_visible = signal(true);
     let chrome_token = signal(0_u64);
     let show_chrome = move || {
-        let token = chrome_token.get().wrapping_add(1);
+        let token = chrome_token.get_untracked().wrapping_add(1);
         chrome_token.set(token);
         chrome_visible.set(true);
         set_timeout(Duration::from_millis(2800), move || {
             let p = state::player().get();
-            if chrome_token.get() == token && p.playing && !p.panel_open && !rate_open.get() {
+            if chrome_token.get_untracked() == token
+                && p.playing
+                && !p.panel_open
+                && !rate_open.get_untracked()
+            {
                 chrome_visible.set(false);
             }
         });
@@ -49,7 +54,7 @@ pub fn PlayerPage() -> impl IntoElement {
     effect(move || {
         let p = player.get();
         if !p.playing || p.panel_open || rate_open.get() {
-            chrome_token.set(chrome_token.get().wrapping_add(1));
+            chrome_token.set(chrome_token.get_untracked().wrapping_add(1));
             chrome_visible.set(true);
         } else {
             show_chrome();
@@ -286,28 +291,55 @@ pub fn PlayerPage() -> impl IntoElement {
     });
     let portrait_mode = player.get().portrait;
     let click_token = signal(0_u64);
-    let video_click = move |event: &PressEvent| {
+    let press_at = signal(0_u64);
+    let press_x = signal(0.0_f32);
+    let press_y = signal(0.0_f32);
+    let video_click = std::rc::Rc::new(move |event: &PressEvent| {
         video_ref.focus();
-        if event.clicks >= 2 {
+        rate_open.set(false);
+        let now = nsh_core::time::unix_ms() as u64;
+        let dx = (event.position.x.0 - press_x.get()).abs();
+        let dy = (event.position.y.0 - press_y.get()).abs();
+        let double = event.clicks >= 2
+            || (press_at.get() != 0
+                && now.saturating_sub(press_at.get()) <= 300
+                && dx <= 8.0
+                && dy <= 8.0);
+        crate::logbook::event(
+            "video_press",
+            serde_json::json!({
+                "clicks": event.clicks,
+                "double": double,
+                "dx": dx,
+                "dy": dy,
+                "since_ms": if press_at.get() == 0 { 0 } else { now.saturating_sub(press_at.get()) },
+            }),
+        );
+        if double {
+            press_at.set(0);
             click_token.set(click_token.get().wrapping_add(1));
             toggle_fullscreen();
             return;
         }
+        press_at.set(now);
+        press_x.set(event.position.x.0);
+        press_y.set(event.position.y.0);
         let token = click_token.get().wrapping_add(1);
         click_token.set(token);
-        set_timeout(Duration::from_millis(220), move || {
+        set_timeout(Duration::from_millis(320), move || {
             if click_token.get() == token {
                 state::cancel_auto_next();
                 state::toggle_play();
             }
         });
-    };
+    });
     let portrait_width = move || {
         let size = nsh_core::element::window();
         let stage_height = (size.height.0 - 56.0 - 64.0).max(160.0);
         (stage_height * 9.0 / 16.0).min((size.width.0 - 48.0).max(160.0))
     };
-    let make_video = move || {
+    let make_video = std::rc::Rc::new(move || {
+        let video_click = video_click.clone();
         video(source)
             .element_ref(&video_ref)
             .w_full()
@@ -321,7 +353,7 @@ pub fn PlayerPage() -> impl IntoElement {
             .on_focus(move || {
                 crate::logbook::event("player_focus", serde_json::json!("video"));
             })
-            .on_press(video_click)
+            .on_press(move |event: &PressEvent| video_click(event))
             .on_load_start(move || {
                 crate::logbook::event(
                     "video_load_start",
@@ -357,7 +389,8 @@ pub fn PlayerPage() -> impl IntoElement {
                     state::observe_end();
                 }
             })
-    };
+            .into_element()
+    });
     let stage = if portrait_mode {
         view()
             .flex_1()
@@ -376,22 +409,16 @@ pub fn PlayerPage() -> impl IntoElement {
                             .min_h(px(0.0))
                             .relative()
                             .bg(STAGE)
-                            .child(make_video())
-                            .child(when(
-                                move || source.get().is_empty(),
+                            .child(dynamic({
+                                let make_video = make_video.clone();
                                 move || {
-                                    view()
-                                        .absolute()
-                                        .inset_0()
-                                        .items_center()
-                                        .justify_center()
-                                        .child(
-                                            text("正在准备播放…".to_owned())
-                                                .text_size(px(12.0))
-                                                .text_color(MUTED),
-                                        )
-                                },
-                            ))
+                                    if source.get().is_empty() {
+                                        loading_stage()
+                                    } else {
+                                        make_video()
+                                    }
+                                }
+                            }))
                             .child(overlays(video_ref)),
                     )
                     .child(control_bar(
@@ -400,6 +427,7 @@ pub fn PlayerPage() -> impl IntoElement {
                         seek_hover,
                         seek_dragging,
                         rate_open,
+                        rate_ignore,
                         true,
                     )),
             )
@@ -410,22 +438,16 @@ pub fn PlayerPage() -> impl IntoElement {
             .min_h(px(0.0))
             .relative()
             .bg(STAGE)
-            .child(make_video())
-            .child(when(
-                move || source.get().is_empty(),
+            .child(dynamic({
+                let make_video = make_video.clone();
                 move || {
-                    view()
-                        .absolute()
-                        .inset_0()
-                        .items_center()
-                        .justify_center()
-                        .child(
-                            text("正在准备播放…".to_owned())
-                                .text_size(px(12.0))
-                                .text_color(MUTED),
-                        )
-                },
-            ))
+                    if source.get().is_empty() {
+                        loading_stage()
+                    } else {
+                        make_video()
+                    }
+                }
+            }))
             .child(overlays(video_ref))
             .into_element()
     };
@@ -437,6 +459,15 @@ pub fn PlayerPage() -> impl IntoElement {
         .relative()
         .flex_col()
         .on_mouse_move(move |_: &MouseEvent| show_chrome())
+        .on_press(move |_: &PressEvent| {
+            if rate_open.get() {
+                if rate_ignore.get() {
+                    rate_ignore.set(false);
+                } else {
+                    rate_open.set(false);
+                }
+            }
+        })
         .child(stage)
         .child(
             view()
@@ -558,6 +589,7 @@ pub fn PlayerPage() -> impl IntoElement {
                     seek_hover,
                     seek_dragging,
                     rate_open,
+                    rate_ignore,
                     false,
                 ))
         }))
@@ -592,6 +624,69 @@ fn self_title() -> String {
         .as_ref()
         .map(|trace| trace.title.clone())
         .unwrap_or_default()
+}
+
+fn loading_stage() -> AnyElement {
+    dynamic(move || {
+        let trace = state::player().get().trace;
+        let poster = trace
+            .as_ref()
+            .map(|trace| trace.poster.clone())
+            .unwrap_or_default();
+        let title = trace
+            .as_ref()
+            .map(|trace| trace.title.clone())
+            .unwrap_or_default();
+        view()
+            .absolute()
+            .inset_0()
+            .bg(STAGE)
+            .children((!poster.is_empty()).then(|| {
+                image(poster)
+                    .absolute()
+                    .inset_0()
+                    .size_full()
+                    .object_fit(ResizeMode::Cover)
+                    .opacity(0.32_f32)
+            }))
+            .child(view().absolute().inset_0().bg(alpha(0x05070c, 0.58)))
+            .child(
+                view()
+                    .absolute()
+                    .inset_0()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(10.0))
+                    .child(
+                        text("正在加载剧集…")
+                            .text_size(px(15.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(TEXT),
+                    )
+                    .child(
+                        text(title)
+                            .text_size(px(11.5))
+                            .text_color(MUTED)
+                            .number_of_lines(1),
+                    )
+                    .child(
+                        view()
+                            .w(px(180.0))
+                            .h(px(4.0))
+                            .rounded_full()
+                            .bg(alpha(0xffffff, 0.12))
+                            .overflow_hidden()
+                            .child(view().w(px(76.0)).h_full().rounded_full().bg(ACCENT)),
+                    )
+                    .child(
+                        text("封面与进度已就绪；正在取回片源与剧集")
+                            .text_size(px(10.5))
+                            .text_color(FAINT),
+                    ),
+            )
+            .into_element()
+    })
+    .into_element()
 }
 
 fn window_clone_mode(window: nsh_core::element::desktop::WindowRef, mode: WindowMode) {
@@ -1065,7 +1160,7 @@ fn rate_options(close: Signal<bool>) -> AnyElement {
     .into_element()
 }
 
-fn rate_button(open: Signal<bool>) -> AnyElement {
+fn rate_button(open: Signal<bool>, ignore: Signal<bool>) -> AnyElement {
     let settings = state::settings();
     dynamic(move || {
         let current = normalize_rate(settings.get().playback_rate);
@@ -1090,7 +1185,10 @@ fn rate_button(open: Signal<bool>) -> AnyElement {
             .role(AccessibilityRole::Button)
             .label("倍速".to_owned())
             .hover(|s| s.bg(HOVER))
-            .on_press(move || open.set(!open.get()))
+            .on_press(move || {
+                ignore.set(true);
+                open.set(!open.get());
+            })
             .child(
                 text(format_rate(current))
                     .text_size(px(10.5))
@@ -1109,50 +1207,43 @@ fn rate_popover(open: Signal<bool>) -> AnyElement {
         }
         view()
             .absolute()
-            .inset_0()
+            .right(px(16.0))
+            .bottom(px(100.0))
+            .p(px(8.0))
+            .rounded(px(10.0))
+            .bg(alpha(0x10141b, 0.98))
+            .border_1()
+            .border_color(alpha(0xe9b872, 0.32))
             .z_index(70)
-            .bg(alpha(0x000000, 0.01))
             .pointer_events(PointerEvents::Auto)
+            .flex_col()
+            .gap(px(5.0))
             .child(
                 view()
-                    .absolute()
-                    .right(px(16.0))
-                    .bottom(px(100.0))
-                    .p(px(8.0))
-                    .rounded(px(10.0))
-                    .bg(alpha(0x10141b, 0.98))
-                    .border_1()
-                    .border_color(alpha(0xe9b872, 0.32))
-                    .pointer_events(PointerEvents::Auto)
-                    .flex_col()
-                    .gap(px(5.0))
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        text("播放速度".to_owned())
+                            .flex_1()
+                            .text_size(px(10.0))
+                            .text_color(FAINT),
+                    )
                     .child(
                         view()
-                            .flex_row()
+                            .size(px(20.0))
+                            .rounded(px(4.0))
                             .items_center()
-                            .gap(px(8.0))
-                            .child(
-                                text("播放速度".to_owned())
-                                    .flex_1()
-                                    .text_size(px(10.0))
-                                    .text_color(FAINT),
-                            )
-                            .child(
-                                view()
-                                    .size(px(20.0))
-                                    .rounded(px(4.0))
-                                    .items_center()
-                                    .justify_center()
-                                    .focusable(true)
-                                    .role(AccessibilityRole::Button)
-                                    .label("关闭倍速菜单".to_owned())
-                                    .hover(|s| s.bg(HOVER))
-                                    .on_press(move |_: &PressEvent| open.set(false))
-                                    .child(icon(Icon::Close, 11.0, || MUTED)),
-                            ),
-                    )
-                    .child(rate_options(open)),
+                            .justify_center()
+                            .focusable(true)
+                            .role(AccessibilityRole::Button)
+                            .label("关闭倍速菜单".to_owned())
+                            .hover(|s| s.bg(HOVER))
+                            .on_press(move |_: &PressEvent| open.set(false))
+                            .child(icon(Icon::Close, 11.0, || MUTED)),
+                    ),
             )
+            .child(rate_options(open))
             .into_element()
     })
     .into_element()
@@ -1164,6 +1255,7 @@ fn control_bar(
     seek_hover: Signal<Option<f32>>,
     seek_dragging: Signal<bool>,
     rate_open: Signal<bool>,
+    rate_ignore: Signal<bool>,
     compact: bool,
 ) -> AnyElement {
     let player = state::player();
@@ -1353,7 +1445,7 @@ fn control_bar(
                 },
             )
         }))
-        .child(rate_button(rate_open))
+        .child(rate_button(rate_open, rate_ignore))
         .child(control_icon(Icon::Panel, "选集", move || {
             let mut state = player.get();
             state.panel_open = !state.panel_open;
