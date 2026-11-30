@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use nsh_core::{
     desktop::WindowMode,
-    element::{KeyOptions, PressEvent, desktop::current_window},
+    element::{KeyOptions, MouseEvent, PressEvent, desktop::current_window},
     keymap::When,
     prelude::*,
 };
@@ -30,6 +30,8 @@ pub fn PlayerPage() -> impl IntoElement {
     let window = current_window();
     let video_ref = element_ref();
     let track_width = signal(0.0_f32);
+    let seek_hover = signal(None::<f32>);
+    let seek_dragging = signal(false);
 
     let toggle_fullscreen = {
         let window = window.clone();
@@ -299,7 +301,12 @@ pub fn PlayerPage() -> impl IntoElement {
                             ))
                             .child(overlays(video_ref)),
                     )
-                    .child(control_bar(video_ref, track_width)),
+                    .child(control_bar(
+                        video_ref,
+                        track_width,
+                        seek_hover,
+                        seek_dragging,
+                    )),
             )
             .into_element()
     } else {
@@ -421,7 +428,10 @@ pub fn PlayerPage() -> impl IntoElement {
                 )),
         )
         .child(stage)
-        .children((!portrait_mode).then(|| control_bar(video_ref, track_width)))
+        .children(
+            (!portrait_mode)
+                .then(|| control_bar(video_ref, track_width, seek_hover, seek_dragging)),
+        )
         .child(dynamic(move || {
             if !fullscreen.get() {
                 return view().into_element();
@@ -926,15 +936,26 @@ fn rate_options() -> AnyElement {
         .into_element()
 }
 
-fn control_bar(video: ElementRef, track_width: Signal<f32>) -> AnyElement {
+fn control_bar(
+    video: ElementRef,
+    track_width: Signal<f32>,
+    seek_hover: Signal<Option<f32>>,
+    seek_dragging: Signal<bool>,
+) -> AnyElement {
     let player = state::player();
     let playing = computed(move || player.get().playing);
     let position = computed(move || player.get().position);
     let duration = computed(move || player.get().duration);
-    let progress = computed(move || player.get().progress());
+    let shown_progress = computed(move || {
+        if seek_dragging.get() {
+            seek_hover.get().unwrap_or_else(|| player.get().progress())
+        } else {
+            player.get().progress()
+        }
+    });
     let muted = computed(move || player.get().muted);
     view()
-        .h(px(104.0))
+        .h(px(144.0))
         .px(px(16.0))
         .bg(rgb(0x0b0d10))
         .border_t_1()
@@ -944,38 +965,121 @@ fn control_bar(video: ElementRef, track_width: Signal<f32>) -> AnyElement {
         .gap(px(4.0))
         .child(
             view()
-                .h(px(16.0))
+                .h(px(34.0))
                 .w_full()
+                .flex_row()
                 .items_center()
-                .on_layout(move |bounds: &Bounds<Points>| track_width.set(bounds.size.width.0))
-                .on_press(move |event: &PressEvent| {
-                    let state = player.get();
-                    if state.duration <= 0.0 {
-                        return;
-                    }
-                    let ratio = (event.position.x.0 / track_width.get().max(1.0)).clamp(0.0, 1.0);
-                    let target = state.duration * ratio as f64;
-                    video.seek(target);
-                    state::set_position_after_seek(target);
-                    crate::logbook::event(
-                        "player_seek",
-                        serde_json::json!({"to": target, "ratio": ratio}),
-                    );
-                })
+                .gap(px(8.0))
+                .child(
+                    text(move || format_time(position.get()))
+                        .w(px(54.0))
+                        .flex_shrink_0()
+                        .text_size(px(10.5))
+                        .text_color(MUTED)
+                        .tabular_nums()
+                        .number_of_lines(1),
+                )
                 .child(
                     view()
-                        .w_full()
-                        .h(px(4.0))
-                        .rounded_full()
-                        .bg(alpha(0xffffff, 0.16))
-                        .overflow_hidden()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .h_full()
+                        .relative()
+                        .items_center()
+                        .justify_center()
+                        .on_layout(move |bounds: &Bounds<Points>| {
+                            track_width.set(bounds.size.width.0)
+                        })
+                        .on_mouse_move(move |event: &MouseEvent| {
+                            let width = track_width.get().max(1.0);
+                            let ratio = (event.position.x.0 / width).clamp(0.0, 1.0);
+                            let dragging = event.pressed_button.is_some() && seek_dragging.get();
+                            seek_hover.set(Some(ratio));
+                            seek_dragging.set(dragging);
+                        })
+                        .on_mouse_leave(move |_: &MouseEvent| {
+                            seek_hover.set(None);
+                            seek_dragging.set(false);
+                        })
+                        .on_press_down(move |event: &PressEvent| {
+                            let width = track_width.get().max(1.0);
+                            let ratio = (event.position.x.0 / width).clamp(0.0, 1.0);
+                            seek_hover.set(Some(ratio));
+                            seek_dragging.set(true);
+                        })
+                        .on_mouse_up(move |event: &MouseEvent| {
+                            let current = state::player().get();
+                            if !seek_dragging.get() {
+                                return;
+                            }
+                            let width = track_width.get().max(1.0);
+                            let ratio = (event.position.x.0 / width).clamp(0.0, 1.0);
+                            let target = current.duration * ratio as f64;
+                            video.seek(target);
+                            state::set_position_after_seek(target);
+                            seek_hover.set(Some(ratio));
+                            seek_dragging.set(false);
+                            crate::logbook::event(
+                                "player_seek",
+                                serde_json::json!({"to": target, "ratio": ratio, "drag": true}),
+                            );
+                        })
                         .child(
                             view()
-                                .h_full()
-                                .w(move || percentage(progress.get()))
+                                .w_full()
+                                .h(px(4.0))
                                 .rounded_full()
-                                .bg(ACCENT),
-                        ),
+                                .bg(alpha(0xffffff, 0.16))
+                                .overflow_hidden()
+                                .child(
+                                    view()
+                                        .h_full()
+                                        .w(move || percentage(shown_progress.get()))
+                                        .rounded_full()
+                                        .bg(ACCENT),
+                                ),
+                        )
+                        .child(dynamic(move || {
+                            let Some(ratio) = seek_hover.get() else {
+                                return view().into_element();
+                            };
+                            let duration = player.get().duration;
+                            let width = track_width.get().max(1.0);
+                            let bubble_width = 64.0_f32;
+                            let left = (ratio * width - bubble_width / 2.0)
+                                .clamp(0.0, (width - bubble_width).max(0.0));
+                            let target = duration * ratio as f64;
+                            view()
+                                .absolute()
+                                .left(px(left))
+                                .bottom(px(18.0))
+                                .w(px(bubble_width))
+                                .h(px(22.0))
+                                .rounded(px(5.0))
+                                .bg(alpha(0x0b0d10, 0.96))
+                                .border_1()
+                                .border_color(alpha(0xffffff, 0.16))
+                                .items_center()
+                                .justify_center()
+                                .pointer_events(PointerEvents::None)
+                                .child(
+                                    text(format_time(target))
+                                        .text_size(px(10.0))
+                                        .text_color(TEXT)
+                                        .tabular_nums()
+                                        .number_of_lines(1),
+                                )
+                                .into_element()
+                        })),
+                )
+                .child(
+                    view().w(px(54.0)).flex_shrink_0().items_end().child(
+                        text(move || format_time(duration.get()))
+                            .text_size(px(10.5))
+                            .text_color(MUTED)
+                            .tabular_nums()
+                            .number_of_lines(1),
+                    ),
                 ),
         )
         .child(rate_options())
@@ -1030,18 +1134,6 @@ fn control_bar(video: ElementRef, track_width: Signal<f32>) -> AnyElement {
                     video.seek(target);
                     state::set_position_after_seek(target);
                 }))
-                .child(
-                    text(move || {
-                        format!(
-                            "{} / {}",
-                            format_time(position.get()),
-                            format_time(duration.get())
-                        )
-                    })
-                    .text_size(px(11.0))
-                    .text_color(MUTED)
-                    .tabular_nums(),
-                )
                 .child(view().flex_1())
                 .child(dynamic(move || {
                     control_icon(

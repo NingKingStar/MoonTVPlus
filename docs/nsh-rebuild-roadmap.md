@@ -119,6 +119,17 @@ P0 之后只做了 P1 的第一步，范围是搜索增量/建议历史/豆瓣�
 |构建门禁|fmt / clippy `-D warnings` / 49 单测 + 2 集成测试 / release 构建全绿|本地实测|
 |未验证|真实媒体倍速的音高/音画同步、真实片头片尾窗口手感、Linux/多屏/DPI；未改服务端接口，所以未新增隔离契约|截图是演示模式，已在截图 README 标注|
 
+## 2026-11-30 P1 第五批（播放器进度条与时间）
+
+|项目|状态|证据|
+|---|---|---|
+|版本与包|moontv-native 0.7.3；便携包 `moontv-native-0.7.3-windows-x64-portable.zip` + SHA256（README/BUILD/media/exe 均在包内）|`apps/desktop-nsh/dist/`（不入库）|
+|进度条与时间|当前时间左端、总时长右端、轨道居中，单行不换行；时间从按钮排移出|`src/ui/player.rs`、截图 38|
+|悬停气泡|`on_mouse_move` 按 track_width 算比例，轨道内绝对定位气泡显示目标时间，左右 clamp 贴边；`on_mouse_leave` 清除|`src/ui/player.rs`、截图 39|
+|拖动预览|`on_press_down` 建立预览，move 跟随，`on_mouse_up` 才 seek；拖动填充用预览比例，保留点击|`src/ui/player.rs`、截图 40|
+|构建门禁|fmt / clippy `-D warnings` / 49 单测 + 2 集成测试 / release 构建全绿|本地实测|
+|未验证|真实鼠标 hover/leave、长于 1 小时媒体、竖屏/极窄窗、Linux/多屏/DPI；缩略图本轮未做|截图是演示模式；缩略图接入点已保留|
+
 ## README、现有实现与缺失功能的界线
 
 |候选或宣称|实际核对|重构处理|
