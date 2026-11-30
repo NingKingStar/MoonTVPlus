@@ -1749,6 +1749,7 @@ pub fn search_page() -> AnyElement {
                     "首个片源到达即显示；断流时自动降级到普通搜索".to_string()
                 },
                 vec![
+                    button("返回".to_owned(), Btn::Ghost, state::back).into_element(),
                     when(
                         move || search.get().phase == LoadPhase::Loading,
                         || button("取消", Btn::Ghost, state::cancel_search),

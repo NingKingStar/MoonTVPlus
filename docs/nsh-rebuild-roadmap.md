@@ -160,6 +160,20 @@ P0 之后只做了 P1 的第一步，范围是搜索增量/建议历史/豆瓣�
 |构建门禁|fmt / clippy `-D warnings` / 49 单测 + 2 集成测试 / release 构建全绿|本地实测|
 |未验证|真实鼠标双击节奏、真实输入法建议、续播骨架到真实媒体、无边框窗口（未启用）、Linux/多屏/DPI|本轮未改服务端/CI/窗口实现|
 
+## 2026-11-30 P1 第八批（搜索面板 / 类型建议 / 续播缓存）
+
+|项目|状态|证据|
+|---|---|---|
+|版本与包|moontv-native 0.8.2；便携包 `moontv-native-0.8.2-windows-x64-portable.zip` + SHA256|`apps/desktop-nsh/dist/`（不入库）|
+|搜索面板|搜索框 focus 只开面板，不切路由；历史/建议在面板；Enter/点条目才进结果页；结果页返回|`src/state.rs`、`src/ui/shell.rs`、截图 50–52|
+|历史|整行可点、单条删除、清空；面板与搜索框同宽|`src/ui/shell.rs`、截图 50|
+|建议排序|200ms 防抖；最多 8 条；电影/剧集 > 综艺/动漫 > 短剧 > 其他；同类型按完全/前缀/包含；类型标；↑/↓+Enter|`src/state.rs`、`src/ui/shell.rs`、截图 51|
+|账号截断|父容器 max_w 240 + min_w 0，文本 truncate + tooltip 全名|`src/ui/shell.rs`、截图 53|
+|续播|先骨架进 Player（空 URL 不挂 video），5min source+id detail 缓存（集数校验）；日志 resume_click/resume_detail_done/play_start|`src/state.rs`、`src/ui/player.rs`；实测 220ms/35ms|
+|无边框|仅评估：transparent 丢缩放/贴边/最大化；Hidden titlebar 保留|`docs/player-layout-spec.md`|
+|构建门禁|fmt / clippy `-D warnings` / 49 单测 + 2 集成测试 / release 构建全绿|本地实测|
+|未验证|真实输入法/建议类型、真实网络 detail、双击/续播骨架、Linux/多屏/DPI；建议类型依赖当前候选缓存，未知归其他|本轮未改服务端/CI|
+
 ## README、现有实现与缺失功能的界线
 
 |候选或宣称|实际核对|重构处理|

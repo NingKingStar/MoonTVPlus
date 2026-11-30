@@ -237,6 +237,7 @@ pub struct SearchState {
     pub suggestions: Vec<String>,
     pub suggestion_generation: u64,
     pub suggestion_index: Option<usize>,
+    pub panel_open: bool,
     pub history_loaded: bool,
 }
 
@@ -268,6 +269,7 @@ impl Default for SearchState {
             suggestions: Vec::new(),
             suggestion_generation: 0,
             suggestion_index: None,
+            panel_open: false,
             history_loaded: false,
         }
     }
@@ -963,7 +965,6 @@ pub fn open_search() {
         nav().set(value);
     }
     refresh_search_history(false);
-    request_search_focus();
 }
 
 pub fn enter_demo() {
@@ -1278,6 +1279,19 @@ pub fn refresh_favorites_from_instance() {
 /// instance gives each source 20 seconds, so this must outlast that.
 const STREAM_IDLE: Duration = Duration::from_secs(28);
 
+pub fn open_search_panel() {
+    let mut state = search_state().get();
+    state.panel_open = true;
+    search_state().set(state);
+    refresh_search_history(false);
+}
+
+pub fn close_search_panel() {
+    let mut state = search_state().get();
+    state.panel_open = false;
+    search_state().set(state);
+}
+
 pub fn run_search() {
     let mut state = search_state().get();
     if let Some(index) = state.suggestion_index
@@ -1287,7 +1301,7 @@ pub fn run_search() {
     }
     state.suggestion_index = None;
     state.suggestions.clear();
-    state.suggestion_index = None;
+    state.panel_open = false;
     state.generation += 1;
     let generation = state.generation;
     let query = state.draft.trim().to_string();
@@ -1652,6 +1666,86 @@ pub fn cancel_search() {
     toast("已取消搜索", ToastTone::Info);
 }
 
+fn kind_weight(kind: &str) -> u8 {
+    let kind = kind.to_lowercase();
+    if kind.contains("电影") || kind.contains("剧集") || kind.contains("电视剧") {
+        3
+    } else if kind.contains("综艺") || kind.contains("动漫") || kind.contains("番") {
+        2
+    } else if kind.contains("短剧") {
+        1
+    } else {
+        0
+    }
+}
+
+/// A suggestion comes back from the server as text only. Use the kinds of
+/// works we already fetched for the current query (they share titles) when
+/// available; unknown titles stay in the lowest priority bucket.
+fn kind_for_suggestion(state: &SearchState, text: &str) -> String {
+    for work in &state.works {
+        for candidate in &work.candidates {
+            if (candidate.title == text || candidate.title.contains(text))
+                && !candidate.kind.trim().is_empty()
+            {
+                return candidate.kind.clone();
+            }
+        }
+    }
+    "其他".to_string()
+}
+
+pub fn suggestion_kind_label(text: &str) -> String {
+    let state = search_state().get();
+    let kind = kind_for_suggestion(&state, text);
+    let lower = kind.to_lowercase();
+    if lower.contains("电影") {
+        "电影".to_string()
+    } else if lower.contains("剧集") || lower.contains("电视剧") {
+        "剧集".to_string()
+    } else if lower.contains("短剧") {
+        "短剧".to_string()
+    } else if lower.contains("综艺") {
+        "综艺".to_string()
+    } else if lower.contains("动漫") || lower.contains("番") {
+        "动漫".to_string()
+    } else {
+        "其他".to_string()
+    }
+}
+
+fn rank_suggestions(state: &SearchState, query: &str, list: Vec<String>) -> Vec<String> {
+    let query = query.to_lowercase();
+    let mut ranked: Vec<(u8, u8, usize, String)> = list
+        .into_iter()
+        .enumerate()
+        .map(|(index, text)| {
+            let kind = kind_for_suggestion(state, &text);
+            let lower = text.to_lowercase();
+            let relevance = if lower == query {
+                3
+            } else if lower.starts_with(&query) {
+                2
+            } else if lower.contains(&query) {
+                1
+            } else {
+                0
+            };
+            (kind_weight(&kind), relevance, index, text)
+        })
+        .collect();
+    ranked.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+    ranked
+        .into_iter()
+        .take(8)
+        .map(|(_, _, _, text)| text)
+        .collect()
+}
+
 /// Updates the draft and schedules one debounced suggestion request. A newer
 /// keystroke bumps the generation, so an old answer cannot replace it.
 pub fn set_draft(value: &str) {
@@ -1694,7 +1788,7 @@ pub fn set_draft(value: &str) {
                 return;
             }
             if let Ok(list) = result {
-                state.suggestions = list;
+                state.suggestions = rank_suggestions(&state, &trimmed, list);
                 search_state().set(state);
             }
         });
@@ -3357,6 +3451,7 @@ pub fn fetch_detail() {
         }
         match result {
             Ok(candidate) => {
+                remember_detail(&candidate);
                 let episode_count = candidate.episode_count();
                 let mut current = detail_state().get();
                 // A search result may have fresher artwork; keep the fetched
@@ -4205,6 +4300,16 @@ pub fn clear_all_local() {
 /// because signed media URLs expire.
 pub fn resume_progress(entry: &ProgressEntry) {
     let entry = entry.clone();
+    let started_at = nsh_core::time::unix_ms() as u64;
+    logbook::event(
+        "resume_click",
+        serde_json::json!({
+            "source": entry.source,
+            "id": entry.id,
+            "work": entry.work_key,
+            "episode": entry.episode_index,
+        }),
+    );
     if session().get().demo() {
         let works = demo::works();
         if let Some(work) = works.into_iter().find(|work| work.key() == entry.work_key)
@@ -4291,12 +4396,40 @@ pub fn resume_progress(entry: &ProgressEntry) {
     player().set(player_state);
     go(Route::Player);
     let load_token = player().get().load_token;
+    let cached = cached_detail(&entry.source, &entry.id).filter(|candidate| {
+        entry.total_episodes == 0 || candidate.episodes.len() == entry.total_episodes
+    });
+    if let Some(fetched) = cached {
+        logbook::event(
+            "resume_detail_done",
+            serde_json::json!({"ms": nsh_core::time::unix_ms() as u64 - started_at, "cache": true}),
+        );
+        let index = entry
+            .episode_index
+            .min(fetched.episodes.len().saturating_sub(1));
+        start_playback_mode(&fetched, index, entry.duanju);
+        let mut state = player().get();
+        state.resume_at = if entry.completed() {
+            0.0
+        } else {
+            entry.position
+        };
+        state.resume_attempts = 0;
+        state.resume_done = false;
+        player().set(state);
+        return;
+    }
     spawn_global(async move {
         match api::detail(&base, &token, &entry.source, &entry.id, Some(&candidate)).await {
             Ok(fetched) => {
                 if player().get().load_token != load_token || route() != Route::Player {
                     return;
                 }
+                remember_detail(&fetched);
+                logbook::event(
+                    "resume_detail_done",
+                    serde_json::json!({"ms": nsh_core::time::unix_ms() as u64 - started_at, "cache": false}),
+                );
                 let index = entry
                     .episode_index
                     .min(fetched.episodes.len().saturating_sub(1));
@@ -4319,6 +4452,38 @@ pub fn resume_progress(entry: &ProgressEntry) {
             }
         }
     });
+}
+
+static DETAIL_CACHE: std::sync::OnceLock<std::sync::Mutex<Vec<(String, u64, Candidate)>>> =
+    std::sync::OnceLock::new();
+
+fn detail_cache_key(source: &str, id: &str) -> String {
+    format!("{source}+{id}")
+}
+
+fn cached_detail(source: &str, id: &str) -> Option<Candidate> {
+    let now = nsh_core::time::unix_ms() as u64;
+    let cache = DETAIL_CACHE.get_or_init(|| std::sync::Mutex::new(Vec::new()));
+    let mut entries = cache.lock().ok()?;
+    entries.retain(|(_, at, _)| now.saturating_sub(*at) < 300_000);
+    entries
+        .iter()
+        .find(|(key, _, _)| key == &detail_cache_key(source, id))
+        .map(|(_, _, candidate)| candidate.clone())
+}
+
+fn remember_detail(candidate: &Candidate) {
+    if candidate.source.is_empty() || candidate.id.is_empty() || candidate.episodes.is_empty() {
+        return;
+    }
+    let now = nsh_core::time::unix_ms() as u64;
+    let key = detail_cache_key(&candidate.source, &candidate.id);
+    let cache = DETAIL_CACHE.get_or_init(|| std::sync::Mutex::new(Vec::new()));
+    if let Ok(mut entries) = cache.lock() {
+        entries.retain(|(known, at, _)| known != &key && now.saturating_sub(*at) < 300_000);
+        entries.insert(0, (key, now, candidate.clone()));
+        entries.truncate(32);
+    }
 }
 
 fn entry_to_work(entry: &ProgressEntry) -> Work {

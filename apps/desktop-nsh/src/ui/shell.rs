@@ -7,13 +7,13 @@ use nsh_core::{
 };
 
 use crate::{
-    state::{self, Route},
+    state::{self, LoadPhase, Route},
     ui::{
         icons::{Icon, icon},
         pages,
         player::PlayerPage,
         theme::*,
-        widgets::{demo_chip, toast_overlay},
+        widgets::{Btn, button, demo_chip, toast_overlay},
     },
 };
 
@@ -30,7 +30,7 @@ pub fn Shell() -> impl IntoElement {
             if state::route() == Route::Player {
                 state::save_progress(true);
             }
-            state::open_search();
+            state::open_search_panel();
             set_timeout(std::time::Duration::from_millis(120), move || {
                 search_ref.focus()
             });
@@ -38,6 +38,7 @@ pub fn Shell() -> impl IntoElement {
     );
     view()
         .flex_1()
+        .relative()
         .child(dynamic(move || {
             view()
                 .flex_1()
@@ -79,6 +80,7 @@ pub fn Shell() -> impl IntoElement {
                 .into_element()
         }))
         .child(toast_overlay())
+        .child(search_panel_overlay())
         .into_element()
 }
 
@@ -381,6 +383,236 @@ fn topbar(search_ref: ElementRef) -> AnyElement {
         .into_element()
 }
 
+fn search_panel_overlay() -> AnyElement {
+    dynamic(move || {
+        if !state::search_state().get().panel_open || state::route() == Route::Player {
+            return view().into_element();
+        }
+        SearchPanel::element(()).into_element()
+    })
+    .into_element()
+}
+
+#[component]
+fn SearchPanel() -> impl IntoElement {
+    on_key_with(
+        "down",
+        KeyOptions {
+            when: When::Always,
+            for_focus: true,
+            ..Default::default()
+        },
+        move |_| state::move_suggestion(1),
+    );
+    on_key_with(
+        "up",
+        KeyOptions {
+            when: When::Always,
+            for_focus: true,
+            ..Default::default()
+        },
+        move |_| state::move_suggestion(-1),
+    );
+    on_key("escape", move |_| state::close_search_panel());
+    let search = state::search_state();
+    dynamic(move || {
+        let state_ = search.get();
+        let has_query = !state_.draft.trim().is_empty();
+        view()
+            .absolute()
+            .top(px(TOPBAR_H))
+            .right(px(26.0))
+            .w(px(390.0))
+            .max_h(px(480.0))
+            .p(px(10.0))
+            .rounded(px(10.0))
+            .bg(alpha(0x10141b, 0.99))
+            .border_1()
+            .border_color(alpha(0xe9b872, 0.3))
+            .z_index(80)
+            .gap(px(8.0))
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        text(if has_query {
+                            "搜索建议"
+                        } else {
+                            "搜索历史"
+                        })
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(FAINT),
+                    )
+                    .child(
+                        view()
+                            .size(px(22.0))
+                            .rounded(px(5.0))
+                            .items_center()
+                            .justify_center()
+                            .focusable(true)
+                            .role(AccessibilityRole::Button)
+                            .label("关闭搜索面板".to_owned())
+                            .hover(|s| s.bg(HOVER))
+                            .on_press(move |_: &PressEvent| state::close_search_panel())
+                            .child(icon(Icon::Close, 12.0, || MUTED)),
+                    ),
+            )
+            .children((!has_query && !state_.history.is_empty()).then(|| {
+                view()
+                    .gap(px(2.0))
+                    .children(
+                        state_
+                            .history
+                            .iter()
+                            .take(7)
+                            .map(|keyword| history_panel_row(keyword.clone())),
+                    )
+                    .child(view().flex_row().justify_end().child(button(
+                        "清空历史".to_owned(),
+                        Btn::Ghost,
+                        state::clear_search_history,
+                    )))
+                    .into_element()
+            }))
+            .children((has_query && !state_.suggestions.is_empty()).then(|| {
+                view()
+                    .gap(px(2.0))
+                    .children(
+                        state_
+                            .suggestions
+                            .iter()
+                            .enumerate()
+                            .map(|(index, keyword)| {
+                                suggestion_panel_row(
+                                    keyword.clone(),
+                                    state_.suggestion_index == Some(index),
+                                )
+                            }),
+                    )
+                    .into_element()
+            }))
+            .children((has_query && state_.suggestions.is_empty()).then(|| {
+                text(if state_.phase == LoadPhase::Loading {
+                    "正在搜索…"
+                } else {
+                    "按 Enter 搜索"
+                })
+                .text_size(px(11.5))
+                .text_color(FAINT)
+                .p(px(6.0))
+            }))
+            .children((!has_query && state_.history.is_empty()).then(|| {
+                text("输入片名、类型或片源；按 Enter 或点搜索进入结果页")
+                    .text_size(px(11.0))
+                    .text_color(FAINT)
+                    .p(px(6.0))
+            }))
+            .into_element()
+    })
+    .into_element()
+}
+
+fn history_panel_row(keyword: String) -> AnyElement {
+    let search = keyword.clone();
+    let remove = keyword.clone();
+    view()
+        .w_full()
+        .h(px(34.0))
+        .flex_row()
+        .items_center()
+        .rounded(px(6.0))
+        .hover(|s| s.bg(HOVER))
+        .child(
+            view()
+                .flex_1()
+                .min_w(px(0.0))
+                .h_full()
+                .px(px(8.0))
+                .items_center()
+                .focusable(true)
+                .role(AccessibilityRole::Button)
+                .label(format!("搜索：{keyword}"))
+                .on_press(move || state::search_for(search.clone()))
+                .child(
+                    text(keyword)
+                        .truncate()
+                        .text_size(px(11.5))
+                        .text_color(TEXT),
+                ),
+        )
+        .child(
+            view()
+                .size(px(26.0))
+                .rounded(px(5.0))
+                .items_center()
+                .justify_center()
+                .focusable(true)
+                .role(AccessibilityRole::Button)
+                .label(format!("删除搜索历史：{remove}"))
+                .hover(|s| s.bg(HOVER))
+                .on_press(move |_: &PressEvent| state::remove_search_history(&remove))
+                .child(icon(Icon::Close, 11.0, || FAINT)),
+        )
+        .into_element()
+}
+
+fn suggestion_panel_row(keyword: String, active: bool) -> AnyElement {
+    let search = keyword.clone();
+    let kind = state::suggestion_kind_label(&keyword);
+    let (tag, tag_bg) = match kind.as_str() {
+        "电影" | "剧集" => (kind.clone(), alpha(0x86b4ff, 0.16)),
+        "综艺" | "动漫" => (kind.clone(), alpha(0xbe8cff, 0.16)),
+        "短剧" => (kind.clone(), DEMO_TINT),
+        _ => (kind.clone(), RAISED),
+    };
+    view()
+        .w_full()
+        .h(px(36.0))
+        .px(px(8.0))
+        .flex_row()
+        .items_center()
+        .gap(px(8.0))
+        .rounded(px(6.0))
+        .bg(if active { RAISED } else { alpha(0x000000, 0.0) })
+        .border_1()
+        .border_color(if active {
+            alpha(0xe9b872, 0.4)
+        } else {
+            alpha(0x000000, 0.0)
+        })
+        .hover(|s| s.bg(HOVER))
+        .focusable(true)
+        .role(AccessibilityRole::Button)
+        .label(format!("搜索：{keyword}"))
+        .on_press(move || state::search_for(search.clone()))
+        .child(
+            view()
+                .h(px(20.0))
+                .px(px(6.0))
+                .rounded(px(4.0))
+                .bg(tag_bg)
+                .items_center()
+                .justify_center()
+                .child(text(tag).text_size(px(9.5)).text_color(if active {
+                    ACCENT
+                } else {
+                    MUTED
+                })),
+        )
+        .child(
+            text(keyword)
+                .flex_1()
+                .min_w(px(0.0))
+                .truncate()
+                .text_size(px(11.5))
+                .text_color(TEXT),
+        )
+        .into_element()
+}
+
 fn search_bar(search_ref: ElementRef) -> AnyElement {
     let search = state::search_state();
     view()
@@ -410,10 +642,7 @@ fn search_bar(search_ref: ElementRef) -> AnyElement {
                 .text_size(px(12.5))
                 .value(move || search.get().draft)
                 .on_focus(move || {
-                    if state::route() != Route::Search {
-                        state::go(Route::Search);
-                    }
-                    state::refresh_search_history(false);
+                    state::open_search_panel();
                 })
                 .on_change(move |value: &str| state::set_draft(value))
                 .on_submit(move |_: &str| state::run_search()),
