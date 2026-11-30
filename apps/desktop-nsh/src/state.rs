@@ -3711,6 +3711,11 @@ pub fn observe_buffering(buffering: bool) {
 
 pub fn observe_error(message: impl Into<String>) {
     let message = message.into();
+    // An empty source can be reported while the queue is still being filled;
+    // it is not a real playback failure.
+    if player().get().url().trim().is_empty() {
+        return;
+    }
     if switch_to_backup_source(&message) {
         return;
     }
@@ -4211,7 +4216,10 @@ pub fn resume_progress(entry: &ProgressEntry) {
     detail.generation += 1;
     detail.selected_episode = entry.episode_index;
     detail_state().set(detail);
-    go(Route::Player);
+    // Stay where the user is until the detail arrives: navigating first makes
+    // the player mount with an empty source, which the native video engine
+    // reports as "no asset directory to resolve it from".
+    toast("正在准备继续观看…", ToastTone::Info);
     let mut player_state = player().get();
     player_state.trace = Some(PlayTrace {
         source: entry.source.clone(),

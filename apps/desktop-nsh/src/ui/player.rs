@@ -885,55 +885,60 @@ fn skip_prompt(video: ElementRef) -> AnyElement {
 }
 
 fn rate_options() -> AnyElement {
-    let current = normalize_rate(state::settings().get().playback_rate);
-    view()
-        .flex_row()
-        .items_center()
-        .gap(px(5.0))
-        .child(
-            text("播放速度".to_owned())
-                .text_size(px(9.5))
-                .text_color(FAINT),
-        )
-        .children(PLAYBACK_RATES.iter().copied().map(|rate| {
-            let active = (rate - current).abs() < 0.001;
-            view()
-                .h(px(26.0))
-                .px(px(8.0))
-                .rounded(px(6.0))
-                .bg(if active { DEMO_TINT } else { RAISED })
-                .border_1()
-                .border_color(if active {
-                    alpha(0xe9b872, 0.45)
-                } else {
-                    BORDER
-                })
-                .items_center()
-                .justify_center()
-                .focusable(true)
-                .role(AccessibilityRole::Button)
-                .label(format!("播放速度 {}", format_rate(rate)))
-                .hover(|s| s.bg(HOVER))
-                .on_press(move || {
-                    state::set_playback_rate(rate);
-                    crate::logbook::event(
-                        "player_rate",
-                        serde_json::json!({"rate": rate, "how": "menu"}),
-                    );
-                })
-                .child(
-                    text(format_rate(rate))
-                        .text_size(px(10.0))
-                        .font_weight(if active {
-                            FontWeight::SEMIBOLD
-                        } else {
-                            FontWeight::MEDIUM
-                        })
-                        .text_color(if active { ACCENT } else { MUTED }),
-                )
-                .into_element()
-        }))
-        .into_element()
+    // Read the rate inside `dynamic`: a plain build-time capture left every
+    // button looking inactive after a click even though playback changed.
+    dynamic(move || {
+        let current = normalize_rate(state::settings().get().playback_rate);
+        view()
+            .flex_row()
+            .items_center()
+            .gap(px(5.0))
+            .child(
+                text("播放速度".to_owned())
+                    .text_size(px(9.5))
+                    .text_color(FAINT),
+            )
+            .children(PLAYBACK_RATES.iter().copied().map(move |rate| {
+                let active = (rate - current).abs() < 0.001;
+                view()
+                    .h(px(26.0))
+                    .px(px(8.0))
+                    .rounded(px(6.0))
+                    .bg(if active { DEMO_TINT } else { RAISED })
+                    .border_1()
+                    .border_color(if active {
+                        alpha(0xe9b872, 0.45)
+                    } else {
+                        BORDER
+                    })
+                    .items_center()
+                    .justify_center()
+                    .focusable(true)
+                    .role(AccessibilityRole::Button)
+                    .label(format!("播放速度 {}", format_rate(rate)))
+                    .hover(|s| s.bg(HOVER))
+                    .on_press(move || {
+                        state::set_playback_rate(rate);
+                        crate::logbook::event(
+                            "player_rate",
+                            serde_json::json!({"rate": rate, "how": "menu"}),
+                        );
+                    })
+                    .child(
+                        text(format_rate(rate))
+                            .text_size(px(10.0))
+                            .font_weight(if active {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::MEDIUM
+                            })
+                            .text_color(if active { ACCENT } else { MUTED }),
+                    )
+                    .into_element()
+            }))
+            .into_element()
+    })
+    .into_element()
 }
 
 fn control_bar(
