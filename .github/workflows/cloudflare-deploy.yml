@@ -6,7 +6,10 @@ on:
       - main #或你的主分支名称
     paths-ignore:
       - 'apps/desktop-nsh/**'
-      - 'docs/nsh-*'
+      # Any documentation update is not a production change; the old
+      # docs/nsh-* pattern missed files such as player-layout-spec.md and
+      # still triggered a deploy that waited for approval.
+      - 'docs/**'
   workflow_dispatch:
 
 concurrency:
