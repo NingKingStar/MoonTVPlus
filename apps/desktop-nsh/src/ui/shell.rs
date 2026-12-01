@@ -1,7 +1,8 @@
 //! The app shell: navigation column, search bar and content switch.
 
 use nsh_core::{
-    element::{KeyOptions, input},
+    desktop::{TitleBarOptions, TitleBarStyle, WindowAttributes},
+    element::{KeyOptions, desktop::current_window, input},
     keymap::When,
     prelude::*,
 };
@@ -20,6 +21,19 @@ use crate::{
 #[component]
 pub fn Shell() -> impl IntoElement {
     let search_ref = element_ref();
+    let window = current_window();
+    effect(move || {
+        let mut title_bar = TitleBarOptions::default();
+        title_bar.style = TitleBarStyle::Hidden;
+        title_bar.height = Some(nsh_core::geometry::Points(40.0));
+        let mut attributes = WindowAttributes::default();
+        attributes.title_bar = Some(title_bar);
+        window.set(attributes);
+        crate::logbook::event(
+            "window_chrome",
+            serde_json::json!({"style": "hidden", "height": 40}),
+        );
+    });
     on_key_with(
         "ctrl+k",
         KeyOptions {
@@ -38,7 +52,9 @@ pub fn Shell() -> impl IntoElement {
     );
     view()
         .flex_1()
+        .flex_col()
         .relative()
+        .child(shell_titlebar())
         .child(dynamic(move || {
             view()
                 .flex_1()
@@ -81,6 +97,52 @@ pub fn Shell() -> impl IntoElement {
         }))
         .child(toast_overlay())
         .child(search_panel_overlay())
+        .into_element()
+}
+
+fn shell_titlebar() -> AnyElement {
+    let player = state::player();
+    view()
+        .w_full()
+        .h(move || px(if player.get().fullscreen { 0.0 } else { 40.0 }))
+        .px(px(12.0))
+        .flex_row()
+        .items_center()
+        .gap(px(9.0))
+        .bg(rgb(0x0c0f14))
+        .border_b_1()
+        .border_b_color(LINE)
+        .overflow_hidden()
+        .window_drag(true)
+        .child(
+            view()
+                .size(px(22.0))
+                .rounded(px(6.0))
+                .bg(ACCENT)
+                .items_center()
+                .justify_center()
+                .child(
+                    text("M")
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(ON_ACCENT),
+                ),
+        )
+        .child(
+            text("MoonTVPlus")
+                .text_size(px(12.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(TEXT),
+        )
+        .child(
+            text(format!("v{}", env!("CARGO_PKG_VERSION")))
+                .text_size(px(10.0))
+                .text_color(FAINT),
+        )
+        .child(view().flex_1())
+        // NSH's hidden title bar draws its three system controls in this
+        // right edge (46pt each). Keep our title/logo clear of them.
+        .child(view().w(px(138.0)).flex_shrink_0())
         .into_element()
 }
 

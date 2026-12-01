@@ -174,6 +174,18 @@ P0 之后只做了 P1 的第一步，范围是搜索增量/建议历史/豆瓣�
 |构建门禁|fmt / clippy `-D warnings` / 49 单测 + 2 集成测试 / release 构建全绿|本地实测|
 |未验证|真实输入法/建议类型、真实网络 detail、双击/续播骨架、Linux/多屏/DPI；建议类型依赖当前候选缓存，未知归其他|本轮未改服务端/CI|
 
+## 2026-12-01 P1 第九批（无边框窗口与自绘标题栏）
+
+|项目|状态|证据|
+|---|---|---|
+|版本与包|moontv-native 0.9.0；便携包 `moontv-native-0.9.0-windows-x64-portable.zip` + SHA256|`apps/desktop-nsh/dist/`（不入库）|
+|Hidden 标题条|Shell effect `WindowRef::set(TitleBarOptions{style:Hidden,height:40})`；保留系统缩放/Snap/最大化|`src/ui/shell.rs`、`docs/window-chrome.md`|
+|自绘条|40pt 左侧 M/MoonTVPlus/v0.9.0；`window_drag(true)` 拖动/双击最大化；右侧 138pt 预留给 NSH caption|`src/ui/shell.rs`、截图 54–56|
+|全屏|`PlayerState.fullscreen` 时标题条高度 0|`src/ui/shell.rs`|
+|验证|普通/最大化/窄窗截图；系统 caption 46×40|截图 54–56|
+|未验证|真实拖动、双击最大化、边缘缩放、Win11 边缘分屏/混合 DPI/多屏/触摸|后台消息不能替代真实鼠标手势；未改 server/CI|
+|构建门禁|fmt / clippy `-D warnings` / 49 单测 + 2 集成测试 / release 构建全绿|本地实测|
+
 ## README、现有实现与缺失功能的界线
 
 |候选或宣称|实际核对|重构处理|
