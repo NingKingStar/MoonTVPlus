@@ -15,7 +15,9 @@ use crate::{
         Candidate, PLAYBACK_RATES, format_rate, format_time, in_intro_window, in_outro_window,
         intro_skip_target, normalize_rate,
     },
-    state::{self, PanelTab, PlayPhase},
+    state::{
+        self, PanelTab, PlayPhase, PlayerBottomChrome, PlayerFullscreenExiting, PlayerTopChrome,
+    },
     ui::{
         icons::{Icon, icon},
         theme::*,
@@ -34,37 +36,61 @@ pub fn PlayerPage() -> impl IntoElement {
     let seek_dragging = signal(false);
     let rate_open = signal(false);
     let rate_ignore = signal(false);
-    let chrome_visible = signal(true);
-    let chrome_token = signal(0_u64);
-    let show_chrome = move || {
-        let token = chrome_token.get_untracked().wrapping_add(1);
-        chrome_token.set(token);
-        chrome_visible.set(true);
-        set_timeout(Duration::from_millis(2800), move || {
+    let fullscreen_exiting = state::player_fullscreen_exiting();
+    let top_visible = state::player_top_chrome();
+    let bottom_visible = state::player_bottom_chrome();
+    let top_token = signal(0_u64);
+    let bottom_token = signal(0_u64);
+    let show_top = move || {
+        let token = top_token.get_untracked().wrapping_add(1);
+        top_token.set(token);
+        top_visible.set(PlayerTopChrome(true));
+        set_timeout(Duration::from_millis(3000), move || {
             let p = state::player().get();
-            if chrome_token.get_untracked() == token
-                && p.playing
-                && !p.panel_open
-                && !rate_open.get_untracked()
-            {
-                chrome_visible.set(false);
+            if top_token.get_untracked() == token && !p.panel_open && !rate_open.get_untracked() {
+                top_visible.set(PlayerTopChrome(false));
             }
         });
     };
-    effect(move || {
-        let p = player.get();
-        if !p.playing || p.panel_open || rate_open.get() {
-            chrome_token.set(chrome_token.get_untracked().wrapping_add(1));
-            chrome_visible.set(true);
-        } else {
-            show_chrome();
-        }
-    });
+    let show_bottom = move || {
+        let token = bottom_token.get_untracked().wrapping_add(1);
+        bottom_token.set(token);
+        bottom_visible.set(PlayerBottomChrome(true));
+        set_timeout(Duration::from_millis(3000), move || {
+            let p = state::player().get();
+            if bottom_token.get_untracked() == token && !p.panel_open && !rate_open.get_untracked()
+            {
+                bottom_visible.set(PlayerBottomChrome(false));
+            }
+        });
+    };
+    let show_chrome = move || {
+        show_top();
+        show_bottom();
+    };
+    let hide_top = move || {
+        top_token.set(top_token.get_untracked().wrapping_add(1));
+        top_visible.set(PlayerTopChrome(false));
+    };
+    let hide_bottom = move || {
+        bottom_token.set(bottom_token.get_untracked().wrapping_add(1));
+        bottom_visible.set(PlayerBottomChrome(false));
+    };
+    let hide_chrome = move || {
+        hide_top();
+        hide_bottom();
+    };
+    let initial_chrome = signal(false);
+    if !initial_chrome.get_untracked() {
+        initial_chrome.set(true);
+        show_chrome();
+    }
 
     let toggle_fullscreen = {
         let window = window.clone();
         move || {
             let full = state::player().get().fullscreen;
+            fullscreen_exiting.set(PlayerFullscreenExiting(full));
             let mut state = player.get();
             state.fullscreen = !full;
             player.set(state);
@@ -78,12 +104,19 @@ pub fn PlayerPage() -> impl IntoElement {
                 "player_fullscreen",
                 serde_json::json!({"full": !full, "how": "F/button"}),
             );
+            if full {
+                show_chrome();
+                set_timeout(Duration::from_millis(2500), hide_chrome);
+            } else {
+                hide_chrome();
+            }
         }
     };
     let toggle_fullscreen_esc = {
         let window = window.clone();
         move || {
             if state::player().get().fullscreen {
+                fullscreen_exiting.set(PlayerFullscreenExiting(true));
                 window.set_mode(WindowMode::Normal);
                 let mut state = player.get();
                 state.fullscreen = false;
@@ -93,6 +126,8 @@ pub fn PlayerPage() -> impl IntoElement {
                     "player_fullscreen",
                     serde_json::json!({"full": false, "how": "Esc"}),
                 );
+                show_chrome();
+                set_timeout(Duration::from_millis(2500), hide_chrome);
             }
         }
     };
@@ -213,23 +248,29 @@ pub fn PlayerPage() -> impl IntoElement {
         move || {
             if let Some(state_) = window.state() {
                 let is_full = state_.mode == WindowMode::FullScreen;
+                let exiting = fullscreen_exiting.get_untracked().0;
                 let mut state = player.get();
                 if is_full {
-                    if !state.fullscreen {
+                    if !state.fullscreen && !exiting {
                         state.fullscreen = true;
                         player.set(state);
                     }
-                } else if state.fullscreen {
-                    let window = window.clone();
-                    set_timeout(Duration::from_millis(450), move || {
-                        if window.state().map(|state| state.mode) != Some(WindowMode::FullScreen) {
-                            let mut state = player.get();
-                            if state.fullscreen {
-                                state.fullscreen = false;
-                                player.set(state);
+                } else {
+                    fullscreen_exiting.set(PlayerFullscreenExiting(false));
+                    if state.fullscreen {
+                        let window = window.clone();
+                        set_timeout(Duration::from_millis(450), move || {
+                            if window.state().map(|state| state.mode)
+                                != Some(WindowMode::FullScreen)
+                            {
+                                let mut state = player.get();
+                                if state.fullscreen {
+                                    state.fullscreen = false;
+                                    player.set(state);
+                                }
                             }
-                        }
-                    });
+                        });
+                    }
                 }
             }
         }
@@ -458,7 +499,20 @@ pub fn PlayerPage() -> impl IntoElement {
         .bg(STAGE)
         .relative()
         .flex_col()
-        .on_mouse_move(move |_: &MouseEvent| show_chrome())
+        .on_mouse_move(move |event: &MouseEvent| {
+            if state::player().get().fullscreen {
+                let height = nsh_core::element::window().height.0;
+                if event.position.y.0 <= 72.0 {
+                    hide_bottom();
+                    show_top();
+                } else if event.position.y.0 >= height - 110.0 {
+                    hide_top();
+                    show_bottom();
+                }
+            } else {
+                show_chrome();
+            }
+        })
         .on_press(move |_: &PressEvent| {
             if rate_open.get() {
                 if rate_ignore.get() {
@@ -483,16 +537,16 @@ pub fn PlayerPage() -> impl IntoElement {
                 .bg(alpha(0x0c0f14, 0.82))
                 .border_b_1()
                 .border_b_color(alpha(0xffffff, 0.08))
-                .h(move || px(if fullscreen.get() { 0.0 } else { 56.0 }))
+                .h(px(56.0))
                 .opacity(move || {
-                    if chrome_visible.get() && !fullscreen.get() {
+                    if top_visible.get().0 {
                         1.0_f32
                     } else {
                         0.0_f32
                     }
                 })
                 .pointer_events(move || {
-                    if chrome_visible.get() && !fullscreen.get() {
+                    if top_visible.get().0 {
                         PointerEvents::Auto
                     } else {
                         PointerEvents::None
@@ -560,8 +614,7 @@ pub fn PlayerPage() -> impl IntoElement {
                             )
                             .into_element()
                     }
-                }))
-                .child(favorite_button()),
+                })),
         )
         .children((!portrait_mode).then(|| {
             view()
@@ -570,14 +623,14 @@ pub fn PlayerPage() -> impl IntoElement {
                 .right(px(0.0))
                 .bottom(px(0.0))
                 .opacity(move || {
-                    if chrome_visible.get() {
+                    if bottom_visible.get().0 {
                         1.0_f32
                     } else {
                         0.0_f32
                     }
                 })
                 .pointer_events(move || {
-                    if chrome_visible.get() {
+                    if bottom_visible.get().0 {
                         PointerEvents::Auto
                     } else {
                         PointerEvents::None
@@ -606,6 +659,13 @@ pub fn PlayerPage() -> impl IntoElement {
                 .py(px(5.0))
                 .rounded(px(6.0))
                 .bg(alpha(0x000000, 0.55))
+                .opacity(move || {
+                    if top_visible.get().0 {
+                        1.0_f32
+                    } else {
+                        0.0_f32
+                    }
+                })
                 .pointer_events(PointerEvents::None)
                 .child(
                     text("Esc 退出全屏".to_owned())
@@ -1445,6 +1505,7 @@ fn control_bar(
                 },
             )
         }))
+        .child(favorite_button())
         .child(rate_button(rate_open, rate_ignore))
         .child(control_icon(Icon::Panel, "选集", move || {
             let mut state = player.get();
@@ -1464,6 +1525,7 @@ fn control_bar(
             let window = current_window();
             move || {
                 let full = state::player().get().fullscreen;
+                state::player_fullscreen_exiting().set(PlayerFullscreenExiting(full));
                 window.set_mode(if full {
                     WindowMode::Normal
                 } else {

@@ -1229,7 +1229,7 @@ dependencies = [
 
 [[package]]
 name = "moontv-native"
-version = "0.9.0"
+version = "0.9.2"
 dependencies = [
  "env_logger",
  "log",

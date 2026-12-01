@@ -1,10 +1,15 @@
 //! The app shell: navigation column, search bar and content switch.
 
 use nsh_core::{
-    desktop::{TitleBarOptions, TitleBarStyle, WindowAttributes},
+    desktop::{
+        TitleBarOptions, TitleBarStyle, WindowAttributes, WindowFrameStyle, WindowMode,
+        WindowPlacement,
+    },
     element::{KeyOptions, desktop::current_window, input},
+    geometry::{Bounds, Point, Points, Size},
     keymap::When,
     prelude::*,
+    storage::Storage,
 };
 
 use crate::{
@@ -18,21 +23,106 @@ use crate::{
     },
 };
 
+const WINDOW_PLACEMENT_KEY: &str = "moontv.nsh.window.v1";
+
+fn load_window_placement() -> WindowPlacement {
+    if let Some(saved) = Storage::get_item(WINDOW_PLACEMENT_KEY)
+        .and_then(|json| serde_json::from_str::<WindowPlacement>(&json).ok())
+        .filter(|placement| {
+            placement.bounds.size.width.0 >= 1100.0 && placement.bounds.size.height.0 >= 700.0
+        })
+    {
+        let mut placement = saved;
+        if placement.mode == WindowMode::FullScreen {
+            placement.mode = WindowMode::Normal;
+        }
+        return placement;
+    }
+    let displays = nsh_core::element::desktop::displays();
+    let Some(display) = displays
+        .iter()
+        .find(|display| display.primary)
+        .or_else(|| displays.first())
+    else {
+        return WindowPlacement::new(
+            WindowMode::Normal,
+            Bounds::new(
+                Point::new(Points(0.0), Points(0.0)),
+                Size::new(Points(1440.0), Points(900.0)),
+            ),
+        );
+    };
+    let area = display.visible_bounds;
+    let width = (area.size.width.0 * 0.8).max(1100.0).min(area.size.width.0);
+    let height = (area.size.height.0 * 0.8)
+        .max(700.0)
+        .min(area.size.height.0);
+    let x = area.origin.x.0 + (area.size.width.0 - width) / 2.0;
+    let y = area.origin.y.0 + (area.size.height.0 - height) / 2.0;
+    WindowPlacement::new(
+        WindowMode::Normal,
+        Bounds::new(
+            Point::new(Points(x), Points(y)),
+            Size::new(Points(width), Points(height)),
+        ),
+    )
+}
+
 #[component]
 pub fn Shell() -> impl IntoElement {
     let search_ref = element_ref();
     let window = current_window();
-    effect(move || {
-        let mut title_bar = TitleBarOptions::default();
-        title_bar.style = TitleBarStyle::Hidden;
-        title_bar.height = Some(nsh_core::geometry::Points(40.0));
-        let mut attributes = WindowAttributes::default();
-        attributes.title_bar = Some(title_bar);
-        window.set(attributes);
-        crate::logbook::event(
-            "window_chrome",
-            serde_json::json!({"style": "hidden", "height": 40}),
-        );
+    effect({
+        let window = window.clone();
+        move || {
+            let mut title_bar = TitleBarOptions::default();
+            title_bar.style = TitleBarStyle::Hidden;
+            title_bar.height = Some(Points(40.0));
+            let mut attributes = WindowAttributes::default();
+            attributes.title_bar = Some(title_bar);
+            attributes.min_size = Some(Some(Size::new(Points(1100.0), Points(700.0))));
+            window.set(attributes);
+            window.set_placement(load_window_placement());
+            crate::logbook::event(
+                "window_chrome",
+                serde_json::json!({"style": "hidden", "height": 40}),
+            );
+        }
+    });
+    let player_fullscreen = computed(|| state::player().get().fullscreen);
+    let titlebar_visible = computed(|| {
+        state::route() != Route::Player
+            || (!state::player().get().fullscreen && state::player_top_chrome().get().0)
+    });
+    effect({
+        let window = window.clone();
+        move || {
+            let hidden = state::route() == Route::Player
+                && (!state::player_top_chrome().get().0 || player_fullscreen.get());
+            let player_mode = state::route() == Route::Player;
+            let mut title_bar = TitleBarOptions::default();
+            title_bar.style = TitleBarStyle::Hidden;
+            title_bar.height = Some(Points(if hidden { 0.1 } else { 40.0 }));
+            let mut attributes = WindowAttributes::default();
+            attributes.title_bar = Some(title_bar);
+            attributes.frame = Some(if player_mode {
+                WindowFrameStyle::None
+            } else {
+                WindowFrameStyle::Default
+            });
+            window.set(attributes);
+        }
+    });
+    effect({
+        let window = window.clone();
+        move || {
+            let Some(state) = window.state() else {
+                return;
+            };
+            if let Ok(json) = serde_json::to_string(&state.placement) {
+                let _ = Storage::set_item(WINDOW_PLACEMENT_KEY, json);
+            }
+        }
     });
     on_key_with(
         "ctrl+k",
@@ -54,7 +144,13 @@ pub fn Shell() -> impl IntoElement {
         .flex_1()
         .flex_col()
         .relative()
-        .child(shell_titlebar())
+        .child(dynamic(move || {
+            if titlebar_visible.get() {
+                shell_titlebar()
+            } else {
+                view().h(px(0.0)).into_element()
+            }
+        }))
         .child(dynamic(move || {
             view()
                 .flex_1()
@@ -101,10 +197,9 @@ pub fn Shell() -> impl IntoElement {
 }
 
 fn shell_titlebar() -> AnyElement {
-    let player = state::player();
     view()
         .w_full()
-        .h(move || px(if player.get().fullscreen { 0.0 } else { 40.0 }))
+        .h(px(40.0))
         .px(px(12.0))
         .flex_row()
         .items_center()
@@ -133,11 +228,6 @@ fn shell_titlebar() -> AnyElement {
                 .text_size(px(12.5))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(TEXT),
-        )
-        .child(
-            text(format!("v{}", env!("CARGO_PKG_VERSION")))
-                .text_size(px(10.0))
-                .text_color(FAINT),
         )
         .child(view().flex_1())
         // NSH's hidden title bar draws its three system controls in this

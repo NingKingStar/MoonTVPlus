@@ -696,6 +696,33 @@ pub fn player() -> Signal<PlayerState> {
     global::<PlayerState>()
 }
 
+/// Whether the player's top chrome (custom title bar and return strip) is
+/// visible. The shell's title bar reads this so it hides with the player.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PlayerTopChrome(pub bool);
+
+/// Whether the player's bottom control bar is visible. Fullscreen hover
+/// zones can show it independently of the top strip.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PlayerBottomChrome(pub bool);
+
+/// Set while an explicit fullscreen exit is waiting for the window mode to
+/// settle; keeps the window-state sync from re-entering fullscreen.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PlayerFullscreenExiting(pub bool);
+
+pub fn player_top_chrome() -> Signal<PlayerTopChrome> {
+    global::<PlayerTopChrome>()
+}
+
+pub fn player_bottom_chrome() -> Signal<PlayerBottomChrome> {
+    global::<PlayerBottomChrome>()
+}
+
+pub fn player_fullscreen_exiting() -> Signal<PlayerFullscreenExiting> {
+    global::<PlayerFullscreenExiting>()
+}
+
 pub fn ui() -> Signal<UiState> {
     global::<UiState>()
 }
@@ -774,6 +801,8 @@ pub fn bootstrap() {
     global::<Booted>().set(Booted(true));
     let stored = load_settings();
     settings().set(stored.clone());
+    player_top_chrome().set(PlayerTopChrome(true));
+    player_bottom_chrome().set(PlayerBottomChrome(true));
     let profile = if stored.demo_active {
         "demo".to_owned()
     } else {
