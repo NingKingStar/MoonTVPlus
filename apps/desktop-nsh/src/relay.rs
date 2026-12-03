@@ -6,28 +6,44 @@
 //! transcode. This is a product path, not the Node test fixture.
 
 use std::{
+    collections::{BTreeMap, HashMap},
     io::{BufRead, BufReader, Read, Write},
     net::{TcpListener, TcpStream},
+    sync::Arc,
     sync::{Mutex, OnceLock},
     thread,
     time::Duration,
 };
 
 use url::Url;
+mod warm;
+pub use warm::{claim, prepare};
 
-use crate::model::{encode_query, same_origin, short_hash};
+use crate::model::{encode_query, same_origin};
+use windows::Win32::Security::Cryptography::{BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom};
 
 #[derive(Clone)]
 struct RelayConfig {
     /// Scheme, host and port of the instance (no path).
     origin: String,
     token: String,
-    capability: String,
+    signer: MediaSigner,
+    headers: Arc<BTreeMap<String, String>>,
+    /// Script headers are isolated by exact origin and by header set within
+    /// this login. Even two episodes at the same host may use different keys.
+    scripts: Arc<Mutex<HashMap<String, ScriptScope>>>,
+    warm: Arc<Mutex<warm::Cache>>,
+    rule: Option<Arc<crate::ad_rules::Rule>>,
+}
+#[derive(Clone)]
+struct ScriptScope {
+    rule: Option<Arc<crate::ad_rules::Rule>>,
+    origin: String,
+    headers: Arc<BTreeMap<String, String>>,
 }
 
 static PORT: OnceLock<Option<u16>> = OnceLock::new();
 static CONFIG: Mutex<Option<RelayConfig>> = Mutex::new(None);
-static CAP_SEQ: Mutex<u64> = Mutex::new(0);
 
 /// Starts the loopback relay once. It serves nothing until a session is
 /// configured.
@@ -59,6 +75,12 @@ pub fn start() -> Option<u16> {
 fn port() -> Option<u16> {
     *PORT.get()?
 }
+pub(crate) fn is_signed_relay(u: &Url) -> bool {
+    u.host_str() == Some("127.0.0.1")
+        && u.port().is_some()
+        && u.port() == port()
+        && resource(u.as_str()).is_some()
+}
 
 /// Makes the relay serve media for this instance and token only. Called on
 /// login; the previous capability dies with the old session.
@@ -76,24 +98,27 @@ pub fn configure(base: &str, token: &str) {
     let Some(origin) = origin_of(base) else {
         return;
     };
-    let mut seq = CAP_SEQ.lock().unwrap_or_else(|e| e.into_inner());
-    *seq += 1;
-    let capability = short_hash(&format!(
-        "{}:{}:{}:{:?}",
-        origin,
-        short_hash(token),
-        *seq,
-        std::time::SystemTime::now()
-    ));
+    let mut bytes = [0u8; 24];
+    // Windows fills this local buffer with cryptographic random bytes.
+    if unsafe { BCryptGenRandom(None, &mut bytes, BCRYPT_USE_SYSTEM_PREFERRED_RNG) }.is_err() {
+        clear();
+        return;
+    }
+    let signer = MediaSigner {
+        key: ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &bytes),
+        expires: 0,
+        scope: String::new(),
+    };
     *CONFIG.lock().unwrap_or_else(|e| e.into_inner()) = Some(RelayConfig {
         origin: origin.clone(),
         token: token.to_owned(),
-        capability: capability.clone(),
+        signer,
+        headers: Default::default(),
+        scripts: Default::default(),
+        warm: Default::default(),
+        rule: None,
     });
-    crate::logbook::event(
-        "relay_session",
-        serde_json::json!({"origin": origin, "capability": capability}),
-    );
+    crate::logbook::event("relay_session", serde_json::json!({"origin": origin}));
 }
 
 /// Keeps the current capability (in-flight media keeps working) and swaps in
@@ -111,6 +136,7 @@ pub fn update_token(base: &str, token: &str) {
 
 /// Ends the session's relay; requests with the old capability are refused.
 pub fn clear() {
+    crate::quality::clear();
     *CONFIG.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
@@ -125,11 +151,212 @@ pub fn url(upstream: &str) -> Option<String> {
     if !same_origin(upstream, &config.origin) {
         return None;
     }
-    Some(format!(
-        "http://127.0.0.1:{port}/r/{}?u={}",
-        config.capability,
-        encode_query(upstream)
+    Some(config.signer.url(port, upstream))
+}
+
+pub fn script_url(upstream: &str, headers: &BTreeMap<String, String>) -> Option<String> {
+    scoped_url(upstream, headers, None)
+}
+pub fn filter_url(
+    upstream: &str,
+    headers: &BTreeMap<String, String>,
+    source: &str,
+    code: String,
+    version: u64,
+) -> Option<String> {
+    if code.len() > 256 * 1024 {
+        return None;
+    }
+    scoped_url(
+        upstream,
+        headers,
+        Some(Arc::new(crate::ad_rules::Rule {
+            source: source.into(),
+            code,
+            version,
+        })),
+    )
+}
+fn scoped_url(
+    upstream: &str,
+    headers: &BTreeMap<String, String>,
+    rule: Option<Arc<crate::ad_rules::Rule>>,
+) -> Option<String> {
+    if rule.is_none() && headers.is_empty() {
+        return resource(upstream).map(|s| url(&s).unwrap_or(s));
+    }
+    let port = port()?;
+    let mut c = CONFIG.lock().ok()?.clone()?;
+    let parsed = Url::parse(upstream).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https")
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return None;
+    }
+    let origin = parsed.origin().ascii_serialization();
+    let mut filtered = BTreeMap::new();
+    for (name, value) in headers {
+        let n = name.to_ascii_lowercase();
+        if n.len() > 128
+            || value.len() > 8192
+            || !n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            || value.bytes().any(|b| b < 32 || b == 127)
+        {
+            return None;
+        }
+        if matches!(
+            n.as_str(),
+            "user-agent"
+                | "referer"
+                | "origin"
+                | "authorization"
+                | "cookie"
+                | "accept"
+                | "accept-language"
+        ) || n.starts_with("x-")
+        {
+            filtered.insert(n, value.clone());
+        }
+    }
+    let encoded = serde_json::to_vec(&(
+        &origin,
+        &filtered,
+        rule.as_ref().map(|r| (&r.source, r.version, &r.code)),
     ))
+    .ok()?;
+    let digest = ring::hmac::sign(&c.signer.key, &encoded);
+    let scope: String = digest.as_ref().iter().map(|b| format!("{b:02x}")).collect();
+    let mut entries = c.scripts.lock().ok()?;
+    if entries.len() >= 4096 && !entries.contains_key(&scope) {
+        return None;
+    }
+    entries.entry(scope.clone()).or_insert_with(|| ScriptScope {
+        rule,
+        origin,
+        headers: Arc::new(filtered),
+    });
+    c.signer.scope = scope;
+    Some(c.signer.url(port, upstream))
+}
+fn select_scope(config: &mut RelayConfig, url: &Url) -> Option<()> {
+    let scope = url
+        .query_pairs()
+        .find(|(n, _)| n == "s")
+        .map(|(_, v)| v.into_owned())
+        .unwrap_or_default();
+    if scope.is_empty() {
+        return Some(());
+    }
+    let script = config.scripts.lock().ok()?.get(&scope)?.clone();
+    if !same_origin(&script.origin, &config.origin) {
+        config.token.clear();
+    }
+    config.rule = script.rule;
+    config.origin = script.origin;
+    config.headers = script.headers;
+    config.signer.scope = scope;
+    Some(())
+}
+
+#[derive(Clone)]
+struct MediaSigner {
+    key: ring::hmac::Key,
+    expires: u64,
+    scope: String,
+}
+impl MediaSigner {
+    fn payload(&self, upstream: &str) -> String {
+        format!("{}\n{}\n{upstream}", self.expires, self.scope)
+    }
+    fn url(&self, port: u16, upstream: &str) -> String {
+        let tag = ring::hmac::sign(&self.key, self.payload(upstream).as_bytes());
+        let hex: String = tag.as_ref().iter().map(|b| format!("{b:02x}")).collect();
+        format!(
+            "http://127.0.0.1:{port}/r/{hex}?e={}&s={}&u={}",
+            self.expires,
+            self.scope,
+            encode_query(upstream)
+        )
+    }
+    fn verify(&self, tag: &str, upstream: &str) -> bool {
+        if self.expires != 0 && crate::api_transport::now_ms() >= self.expires {
+            return false;
+        }
+        if tag.len() != 64 || !tag.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return false;
+        }
+        let mut bytes = [0u8; 32];
+        for (i, b) in bytes.iter_mut().enumerate() {
+            let Ok(v) = u8::from_str_radix(&tag[i * 2..i * 2 + 2], 16) else {
+                return false;
+            };
+            *b = v;
+        }
+        ring::hmac::verify(&self.key, self.payload(upstream).as_bytes(), &bytes).is_ok()
+    }
+}
+
+pub fn resource(raw: &str) -> Option<String> {
+    let url = Url::parse(raw).ok()?;
+    if !matches!(url.scheme(), "http" | "https")
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return None;
+    }
+    let own_relay =
+        url.host_str() == Some("127.0.0.1") && url.port().is_some() && url.port() == port();
+    let config = CONFIG.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if !own_relay && !config.as_ref().is_some_and(|c| same_origin(raw, &c.origin)) {
+        return Some(raw.into());
+    }
+    let mut config = config?;
+    let upstream = if own_relay {
+        select_scope(&mut config, &url)?;
+        let upstream = url.query_pairs().find(|(k, _)| k == "u")?.1.into_owned();
+        config.signer.expires = url.query_pairs().find(|(k, _)| k == "e")?.1.parse().ok()?;
+        if !config
+            .signer
+            .verify(url.path().strip_prefix("/r/")?, &upstream)
+        {
+            return None;
+        }
+        upstream
+    } else {
+        raw.into()
+    };
+    Some(upstream)
+}
+
+/// Only expose source-supplied headers to the profile-scoped encrypted
+/// download descriptor. The instance bearer is obtained at request time.
+pub(crate) fn download_source(raw: &str) -> Option<(String, BTreeMap<String, String>)> {
+    let clean = resource(raw)?;
+    let link = Url::parse(raw).ok()?;
+    if link.host_str() == Some("127.0.0.1") && link.port().is_some() && link.port() == port() {
+        let mut config = CONFIG.lock().ok()?.clone()?;
+        select_scope(&mut config, &link)?;
+        return Some((clean, config.headers.as_ref().clone()));
+    }
+    Some((clean, BTreeMap::new()))
+}
+
+pub fn external_url(raw: &str) -> Option<String> {
+    let upstream = resource(raw)?;
+    let config = CONFIG.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let parsed = Url::parse(raw).ok()?;
+    if parsed.host_str() == Some("127.0.0.1") && parsed.port() == port() {
+        let mut c = config.clone()?;
+        select_scope(&mut c, &parsed)?;
+        c.signer.expires = crate::api_transport::now_ms() + 2 * 60 * 60 * 1000;
+        return Some(c.signer.url(port()?, &upstream));
+    }
+    let Some(mut config) = config.filter(|c| same_origin(&upstream, &c.origin)) else {
+        return Some(upstream);
+    };
+    config.signer.expires = crate::api_transport::now_ms() + 2 * 60 * 60 * 1000;
+    Some(config.signer.url(port()?, &upstream))
 }
 
 fn handle(mut stream: TcpStream) -> std::io::Result<()> {
@@ -176,10 +403,24 @@ fn handle(mut stream: TcpStream) -> std::io::Result<()> {
         return respond(&mut stream, 400, "Bad Request", &[]);
     };
     let config = CONFIG.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    let Some(config) = config else {
+    let Some(mut config) = config else {
         return respond(&mut stream, 403, "No session", &[]);
     };
-    if *capability != config.capability {
+    let Some(expires) = url
+        .query_pairs()
+        .find(|(k, _)| k == "e")
+        .and_then(|(_, v)| v.parse().ok())
+    else {
+        return respond(&mut stream, 403, "Invalid media link", &[]);
+    };
+    if select_scope(&mut config, &url).is_none() {
+        return respond(&mut stream, 403, "Unknown media scope", &[]);
+    }
+    config.signer.expires = expires;
+    if segments.first() != Some(&"r")
+        || segments.len() != 2
+        || !config.signer.verify(capability, &upstream)
+    {
         return respond(&mut stream, 403, "Expired session", &[]);
     }
     let parsed = match Url::parse(&upstream) {
@@ -191,6 +432,9 @@ fn handle(mut stream: TcpStream) -> std::io::Result<()> {
         || !same_origin(&upstream, &config.origin)
     {
         return respond(&mut stream, 403, "Out of scope", &[]);
+    }
+    if let Some(hit) = warm::get(&config, &upstream, range.as_deref()) {
+        return relay_body(&mut stream, method, hit, &config);
     }
     let result = fetch(&config, &upstream, range.as_deref(), 0);
     match result {
@@ -213,6 +457,7 @@ struct Fetched {
     accept_ranges: Option<String>,
     final_url: String,
     body: Box<dyn Read + Send>,
+    cache_life: Duration,
 }
 
 fn fetch(
@@ -230,16 +475,23 @@ fn fetch(
         .build();
     let mut request = agent
         .get(upstream)
-        .set("Authorization", &format!("Bearer {}", config.token))
         .set("User-Agent", "MoonTVPlus-NSH/0.2 (Windows)")
         .set("Accept", "*/*");
+    if !config.token.is_empty() && !config.headers.contains_key("authorization") {
+        request = request.set("Authorization", &format!("Bearer {}", config.token));
+    }
+    for (name, value) in config.headers.iter() {
+        request = request.set(name, value);
+    }
     if let Some(range) = range {
         request = request.set("Range", range);
     }
     let response = match request.call() {
         Ok(response) => response,
         Err(ureq::Error::Status(_, response)) => response,
-        Err(ureq::Error::Transport(error)) => return Err(error.to_string()),
+        Err(ureq::Error::Transport(error)) => {
+            return Err(format!("upstream transport: {:?}", error.kind()));
+        }
     };
     let status = response.status();
     let content_type = response
@@ -271,6 +523,7 @@ fn fetch(
         content_range: response.header("Content-Range").map(str::to_owned),
         accept_ranges: response.header("Accept-Ranges").map(str::to_owned),
         final_url: upstream.to_owned(),
+        cache_life: warm::life(&response),
         body: Box::new(response.into_reader()),
     })
 }
@@ -298,12 +551,22 @@ fn relay_body(
     ];
     if is_manifest {
         let mut bytes = Vec::new();
-        fetched.body.read_to_end(&mut bytes)?;
+        fetched
+            .body
+            .take(4 * 1024 * 1024 + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() > 4 * 1024 * 1024 {
+            return respond(stream, 502, "Manifest too large", &[]);
+        }
         let text = String::from_utf8_lossy(&bytes);
+        let filtered = config
+            .rule
+            .as_ref()
+            .map(|r| crate::ad_rules::apply(r, &text));
         let rewritten = rewrite_manifest(
-            &text,
+            filtered.as_deref().unwrap_or(&text),
             &fetched.final_url,
-            &config.capability,
+            &config.signer,
             &config.origin,
         );
         let body = rewritten.into_bytes();
@@ -343,7 +606,7 @@ fn relay_body(
     Ok(())
 }
 
-fn rewrite_manifest(text: &str, base: &str, capability: &str, origin: &str) -> String {
+fn rewrite_manifest(text: &str, base: &str, signer: &MediaSigner, origin: &str) -> String {
     let mut out = String::with_capacity(text.len() + 256);
     for line in text.lines() {
         let trimmed = line.trim();
@@ -353,10 +616,10 @@ fn rewrite_manifest(text: &str, base: &str, capability: &str, origin: &str) -> S
             continue;
         }
         if trimmed.starts_with('#') {
-            out.push_str(&rewrite_tag_uris(trimmed, base, capability, origin));
+            out.push_str(&rewrite_tag_uris(trimmed, base, signer, origin));
             out.push('\n');
         } else {
-            match relay_for(trimmed, base, capability, origin) {
+            match relay_for(trimmed, base, signer, origin) {
                 Some(url) => out.push_str(&url),
                 None => out.push_str(trimmed),
             }
@@ -366,7 +629,7 @@ fn rewrite_manifest(text: &str, base: &str, capability: &str, origin: &str) -> S
     out
 }
 
-fn rewrite_tag_uris(line: &str, base: &str, capability: &str, origin: &str) -> String {
+fn rewrite_tag_uris(line: &str, base: &str, signer: &MediaSigner, origin: &str) -> String {
     let mut out = String::with_capacity(line.len() + 128);
     let mut rest = line;
     while let Some(index) = rest.find("URI=\"") {
@@ -374,7 +637,7 @@ fn rewrite_tag_uris(line: &str, base: &str, capability: &str, origin: &str) -> S
         let after = &rest[index + 5..];
         if let Some(end) = after.find('"') {
             let value = &after[..end];
-            match relay_for(value, base, capability, origin) {
+            match relay_for(value, base, signer, origin) {
                 Some(url) => out.push_str(&url),
                 None => out.push_str(value),
             }
@@ -392,7 +655,7 @@ fn rewrite_tag_uris(line: &str, base: &str, capability: &str, origin: &str) -> S
 /// Resolves a manifest URI. Same-origin URIs go through the relay with the
 /// session's Bearer; other origins stay absolute and are loaded by the
 /// player directly, so the instance token is never sent to a third party.
-fn relay_for(value: &str, base: &str, capability: &str, origin: &str) -> Option<String> {
+fn relay_for(value: &str, base: &str, signer: &MediaSigner, origin: &str) -> Option<String> {
     let absolute = if value.starts_with("//") {
         format!("{}:{value}", Url::parse(base).ok()?.scheme())
     } else if value.starts_with("http://") || value.starts_with("https://") {
@@ -406,10 +669,7 @@ fn relay_for(value: &str, base: &str, capability: &str, origin: &str) -> Option<
     }
     if same_origin(&absolute, origin) {
         let port = port()?;
-        Some(format!(
-            "http://127.0.0.1:{port}/r/{capability}?u={}",
-            encode_query(&absolute)
-        ))
+        Some(signer.url(port, &absolute))
     } else {
         Some(absolute)
     }

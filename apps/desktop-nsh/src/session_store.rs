@@ -24,7 +24,7 @@ pub struct Saved {
     pub token: String,
 }
 
-fn protect(data: &[u8]) -> Option<Vec<u8>> {
+pub(crate) fn protect(data: &[u8]) -> Option<Vec<u8>> {
     if data.is_empty() {
         return None;
     }
@@ -50,7 +50,7 @@ fn protect(data: &[u8]) -> Option<Vec<u8>> {
     }
 }
 
-fn unprotect(data: &[u8]) -> Option<Vec<u8>> {
+pub(crate) fn unprotect(data: &[u8]) -> Option<Vec<u8>> {
     if data.is_empty() {
         return None;
     }
@@ -76,7 +76,7 @@ fn unprotect(data: &[u8]) -> Option<Vec<u8>> {
     }
 }
 
-fn to_hex(bytes: &[u8]) -> String {
+pub(crate) fn to_hex(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 2);
     for byte in bytes {
         out.push_str(&format!("{byte:02x}"));
@@ -84,7 +84,7 @@ fn to_hex(bytes: &[u8]) -> String {
     out
 }
 
-fn from_hex(text: &str) -> Option<Vec<u8>> {
+pub(crate) fn from_hex(text: &str) -> Option<Vec<u8>> {
     let text = text.trim();
     if text.is_empty() || !text.len().is_multiple_of(2) {
         return None;

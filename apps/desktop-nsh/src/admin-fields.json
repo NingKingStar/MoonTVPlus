@@ -1,0 +1,957 @@
+[
+  {
+    "group": "SiteConfig",
+    "key": "SiteName",
+    "label": "站点名称",
+    "kind": "text",
+    "options": []
+  },
+  {
+    "group": "SiteConfig",
+    "key": "Announcement",
+    "label": "站点公告",
+    "kind": "text",
+    "options": []
+  },
+  {
+    "group": "SiteConfig",
+    "key": "AnnouncementDisplayMode",
+    "label": "公告频率",
+    "kind": "enum",
+    "options": [
+      "once",
+      "every"
+    ]
+  },
+  {
+    "group": "SiteConfig",
+    "key": "SearchDownstreamMaxPage",
+    "label": "每个片源最大搜索页数",
+    "kind": "number",
+    "options": []
+  },
+  {
+    "group": "SiteConfig",
+    "key": "SiteInterfaceCacheTime",
+    "label": "接口缓存时间",
+    "kind": "number",
+    "options": []
+  },
+  {
+    "group": "SiteConfig",
+    "key": "DoubanProxyType",
+    "label": "豆瓣代理类型",
+    "kind": "text",
+    "options": []
+  },
+  {
+    "group": "SiteConfig",
+    "key": "DoubanProxy",
+    "label": "豆瓣代理地址",
+    "kind": "text",
+    "options": []
+  },
+  {
+    "group": "SiteConfig",
+    "key": "DoubanImageProxyType",
+    "label": "豆瓣图片代理类型",
+    "kind": "text",
+    "options": []
+  },
+  {
+    "group": "SiteConfig",
+    "key": "DoubanImageProxy",
+    "label": "豆瓣图片代理地址",
+    "kind": "text",
+    "options": []
+  },
+  {
+    "group": "SiteConfig",
+    "key": "DisableYellowFilter",
+    "label": "关闭内容过滤",
+    "kind": "bool",
+    "options": []
+  },
+  {
+    "group": "SiteConfig",
+    "key": "FluidSearch",
+    "label": "流式搜索",
+    "kind": "bool",
+    "options": []
+  },
+  {
+    "group": "SiteConfig",
+    "key": "DanmakuSourceType",
+    "label": "DanmakuSourceType",
+    "kind": "enum",
+    "options": [
+      "builtin",
+      "custom"
+    ]
+  },
+  {
+    "group": "SiteConfig",
+    "key": "DanmakuApiBase",
+    "label": "DanmakuApiBase",
+    "kind": "text",
+    "options": []
+  },
+  {
+    "group": "SiteConfig",
+    "key": "DanmakuApiToken",
+    "label": "DanmakuApiToken",
+    "kind": "secret",
+    "options": []
+  },
+  {
+    "group": "SiteConfig",
+    "key": "DanmakuAutoLoadDefault",
+    "label": "是否默认自动加载弹幕",
+    "kind": "bool",
+    "options": []
+  },
+  {
+    "group": "SiteConfig",
+    "key": "TMDBApiKey",
+    "label": "TMDBApiKey",
+    "kind": "secret",
+    "options": []
+  },
+  {
+    "group": "SiteConfig",
+    "key": "TMDBProxy",
+    "label": "TMDBProxy",
+    "kind": "text",
+    "options": []
+  },
+  {
+    "group": "SiteConfig",
+    "key": "TMDBReverseProxy",
+    "label": "TMDBReverseProxy",
+    "kind": "text",
+    "options": []
+  },
+  {
+    "group": "SiteConfig",
+    "key": "TMDBImageBaseUrl",
+    "label": "TMDBImageBaseUrl",
+    "kind": "text",
+    "options": []
+  },
+  {
+    "group": "SiteConfig",
+    "key": "BangumiDataSource",
+    "label": "BangumiDataSource",
+    "kind": "enum",
+    "options": [
+      "direct",
+      "server-proxy",
+      "custom-baseurl",
+      "sakura"
+    ]
+  },
+  {
+    "group": "SiteConfig",
+    "key": "BangumiApiBaseUrl",
+    "label": "BangumiApiBaseUrl",
+    "kind": "text",
+    "options": []
+  },
+  {
+    "group": "SiteConfig",
+    "key": "BangumiImageBaseUrl",
+    "label": "BangumiImageBaseUrl",
+    "kind": "text",
+    "options": []
+  },
+  {
+    "group": "SiteConfig",
+    "key": "BangumiProxy",
+    "label": "BangumiProxy",
+    "kind": "text",
+    "options": []
+  },
+  {
+    "group": "SiteConfig",
+    "key": "LiveChartProxy",
+    "label": "LiveChartProxy",
+    "kind": "text",
+    "options": []
+  },
+  {
+    "group": "SiteConfig",
+    "key": "BannerDataSource",
+    "label": "轮播图数据源：TMDB、TX 或 Douban",
+    "kind": "text",
+    "options": []
+  },
+  {
+    "group": "SiteConfig",
+    "key": "RecommendationDataSource",
+    "label": "更多推荐数据源：Douban、TMDB、Mixed",
+    "kind": "text",
+    "options": []
+  },
+  {
+    "group": "SiteConfig",
+    "key": "LocalSettingsSyncMode",
+    "label": "LocalSettingsSyncMode",
+    "kind": "enum",
+    "options": [
+      "off",
+      "manual",
+      "auto"
+    ]
+  },
+  {
+    "group": "SiteConfig",
+    "key": "EnableComments",
+    "label": "EnableComments",
+    "kind": "bool",
+    "options": []
+  },
+  {
+    "group": "SiteConfig",
+    "key": "CustomAdFilterCode",
+    "label": "自定义广告过滤代码",
+    "kind": "text",
+    "options": []
+  },
+  {
+    "group": "SiteConfig",
+    "key": "CustomAdFilterVersion",
+    "label": "过滤代码版本",
+    "kind": "number",
+    "options": []
+  },
+  {
+    "group": "SiteConfig",
+    "key": "EnableRegistration",
+    "label": "开启注册",
+    "kind": "bool",
+    "options": []
+  },
+  {
+    "group": "SiteConfig",
+    "key": "RequireRegistrationInviteCode",
+    "label": "注册时要求邀请码",
+    "kind": "bool",
+    "options": []
+  },
+  {
+    "group": "SiteConfig",
+    "key": "RegistrationInviteCode",
+    "label": "通用注册邀请码",
+    "kind": "secret",
+    "options": []
+  },
+  {
+    "group": "SiteConfig",
+    "key": "RegistrationRequireTurnstile",
+    "label": "注册启用Cloudflare Turnstile",
+    "kind": "bool",
+    "options": []
+  },
+  {
+    "group": "SiteConfig",
+    "key": "LoginRequireTurnstile",
+    "label": "登录启用Cloudflare Turnstile",
+    "kind": "bool",
+    "options": []
+  },
+  {
+    "group": "SiteConfig",
+    "key": "TurnstileSiteKey",
+    "label": "Cloudflare Turnstile Site Key",
+    "kind": "text",
+    "options": []
+  },
+  {
+    "group": "SiteConfig",
+    "key": "TurnstileSecretKey",
+    "label": "Cloudflare Turnstile Secret Key",
+    "kind": "secret",
+    "options": []
+  },
+  {
+    "group": "SiteConfig",
+    "key": "DefaultUserTags",
+    "label": "注册默认用户组",
+    "kind": "list",
+    "options": []
+  },
+  {
+    "group": "SiteConfig",
+    "key": "EnableOIDCLogin",
+    "label": "启用OIDC登录",
+    "kind": "bool",
+    "options": []
+  },
+  {
+    "group": "SiteConfig",
+    "key": "EnableOIDCRegistration",
+    "label": "启用OIDC注册",
+    "kind": "bool",
+    "options": []
+  },
+  {
+    "group": "SiteConfig",
+    "key": "OIDCIssuer",
+    "label": "OIDC Issuer URL (用于自动发现)",
+    "kind": "text",
+    "options": []
+  },
+  {
+    "group": "SiteConfig",
+    "key": "OIDCAuthorizationEndpoint",
+    "label": "授权端点",
+    "kind": "text",
+    "options": []
+  },
+  {
+    "group": "SiteConfig",
+    "key": "OIDCTokenEndpoint",
+    "label": "Token端点",
+    "kind": "text",
+    "options": []
+  },
+  {
+    "group": "SiteConfig",
+    "key": "OIDCUserInfoEndpoint",
+    "label": "用户信息端点",
+    "kind": "text",
+    "options": []
+  },
+  {
+    "group": "SiteConfig",
+    "key": "OIDCClientId",
+    "label": "OIDC Client ID",
+    "kind": "text",
+    "options": []
+  },
+  {
+    "group": "SiteConfig",
+    "key": "OIDCClientSecret",
+    "label": "OIDC 客户端密钥",
+    "kind": "secret",
+    "options": []
+  },
+  {
+    "group": "SiteConfig",
+    "key": "OIDCButtonText",
+    "label": "OIDC登录按钮文字",
+    "kind": "text",
+    "options": []
+  },
+  {
+    "group": "SiteConfig",
+    "key": "OIDCMinTrustLevel",
+    "label": "最低信任等级",
+    "kind": "number",
+    "options": []
+  },
+  {
+    "group": "SiteConfig",
+    "key": "AnalyticsEnabled",
+    "label": "是否启用流量统计",
+    "kind": "bool",
+    "options": []
+  },
+  {
+    "group": "SiteConfig",
+    "key": "AnalyticsProvider",
+    "label": "统计服务提供商",
+    "kind": "enum",
+    "options": [
+      "umami",
+      "google",
+      "clarity",
+      "custom"
+    ]
+  },
+  {
+    "group": "SiteConfig",
+    "key": "AnalyticsScriptUrl",
+    "label": "脚本URL",
+    "kind": "text",
+    "options": []
+  },
+  {
+    "group": "SiteConfig",
+    "key": "AnalyticsWebsiteId",
+    "label": "网站ID",
+    "kind": "text",
+    "options": []
+  },
+  {
+    "group": "SiteConfig",
+    "key": "AnalyticsCustomScript",
+    "label": "自定义统计代码",
+    "kind": "text",
+    "options": []
+  },
+  {
+    "group": "ThemeConfig",
+    "key": "enableBuiltInTheme",
+    "label": "是否启用内置主题",
+    "kind": "bool",
+    "options": []
+  },
+  {
+    "group": "ThemeConfig",
+    "key": "builtInTheme",
+    "label": "内置主题名称",
+    "kind": "text",
+    "options": []
+  },
+  {
+    "group": "ThemeConfig",
+    "key": "customCSS",
+    "label": "自定义CSS",
+    "kind": "text",
+    "options": []
+  },
+  {
+    "group": "ThemeConfig",
+    "key": "enableCache",
+    "label": "是否启用浏览器缓存",
+    "kind": "bool",
+    "options": []
+  },
+  {
+    "group": "ThemeConfig",
+    "key": "cacheMinutes",
+    "label": "缓存时间",
+    "kind": "number",
+    "options": []
+  },
+  {
+    "group": "ThemeConfig",
+    "key": "cacheVersion",
+    "label": "CSS版本号",
+    "kind": "number",
+    "options": []
+  },
+  {
+    "group": "ThemeConfig",
+    "key": "loginBackgroundImage",
+    "label": "登录界面背景图",
+    "kind": "text",
+    "options": []
+  },
+  {
+    "group": "ThemeConfig",
+    "key": "registerBackgroundImage",
+    "label": "注册界面背景图",
+    "kind": "text",
+    "options": []
+  },
+  {
+    "group": "ThemeConfig",
+    "key": "homeBackgroundImage",
+    "label": "首页背景图",
+    "kind": "text",
+    "options": []
+  },
+  {
+    "group": "ThemeConfig",
+    "key": "progressThumbType",
+    "label": "图标类型",
+    "kind": "enum",
+    "options": [
+      "default",
+      "preset",
+      "custom"
+    ]
+  },
+  {
+    "group": "ThemeConfig",
+    "key": "progressThumbPresetId",
+    "label": "预制图标ID",
+    "kind": "text",
+    "options": []
+  },
+  {
+    "group": "ThemeConfig",
+    "key": "progressThumbCustomUrl",
+    "label": "自定义图标URL",
+    "kind": "text",
+    "options": []
+  },
+  {
+    "group": "ThemeConfig",
+    "key": "loadingStyle",
+    "label": "loadingStyle",
+    "kind": "enum",
+    "options": [
+      "classic",
+      "grid",
+      "talisman"
+    ]
+  },
+  {
+    "group": "ThemeConfig",
+    "key": "rateBadgeStyle",
+    "label": "rateBadgeStyle",
+    "kind": "enum",
+    "options": [
+      "default",
+      "flag",
+      "medal"
+    ]
+  },
+  {
+    "group": "AIConfig",
+    "key": "Enabled",
+    "label": "是否启用AI问片功能",
+    "kind": "bool",
+    "options": []
+  },
+  {
+    "group": "AIConfig",
+    "key": "Provider",
+    "label": "模型提供商",
+    "kind": "enum",
+    "options": [
+      "openai",
+      "claude",
+      "custom"
+    ]
+  },
+  {
+    "group": "AIConfig",
+    "key": "OpenAIApiKey",
+    "label": "OpenAI API 密钥",
+    "kind": "secret",
+    "options": []
+  },
+  {
+    "group": "AIConfig",
+    "key": "OpenAIBaseURL",
+    "label": "自定义API地址",
+    "kind": "text",
+    "options": []
+  },
+  {
+    "group": "AIConfig",
+    "key": "OpenAIModel",
+    "label": "模型名称",
+    "kind": "text",
+    "options": []
+  },
+  {
+    "group": "AIConfig",
+    "key": "ClaudeApiKey",
+    "label": "Claude API 密钥",
+    "kind": "secret",
+    "options": []
+  },
+  {
+    "group": "AIConfig",
+    "key": "ClaudeBaseURL",
+    "label": "Claude Messages API根地址",
+    "kind": "text",
+    "options": []
+  },
+  {
+    "group": "AIConfig",
+    "key": "ClaudeModel",
+    "label": "模型名称",
+    "kind": "text",
+    "options": []
+  },
+  {
+    "group": "AIConfig",
+    "key": "CustomApiKey",
+    "label": "自定义模型密钥",
+    "kind": "secret",
+    "options": []
+  },
+  {
+    "group": "AIConfig",
+    "key": "CustomBaseURL",
+    "label": "CustomBaseURL",
+    "kind": "text",
+    "options": []
+  },
+  {
+    "group": "AIConfig",
+    "key": "CustomModel",
+    "label": "CustomModel",
+    "kind": "text",
+    "options": []
+  },
+  {
+    "group": "AIConfig",
+    "key": "EnableDecisionModel",
+    "label": "是否启用决策模型",
+    "kind": "bool",
+    "options": []
+  },
+  {
+    "group": "AIConfig",
+    "key": "DecisionProvider",
+    "label": "决策模型提供商",
+    "kind": "enum",
+    "options": [
+      "openai",
+      "claude",
+      "custom"
+    ]
+  },
+  {
+    "group": "AIConfig",
+    "key": "DecisionOpenAIApiKey",
+    "label": "DecisionOpenAIApiKey",
+    "kind": "secret",
+    "options": []
+  },
+  {
+    "group": "AIConfig",
+    "key": "DecisionOpenAIBaseURL",
+    "label": "DecisionOpenAIBaseURL",
+    "kind": "text",
+    "options": []
+  },
+  {
+    "group": "AIConfig",
+    "key": "DecisionOpenAIModel",
+    "label": "DecisionOpenAIModel",
+    "kind": "text",
+    "options": []
+  },
+  {
+    "group": "AIConfig",
+    "key": "DecisionClaudeApiKey",
+    "label": "DecisionClaudeApiKey",
+    "kind": "secret",
+    "options": []
+  },
+  {
+    "group": "AIConfig",
+    "key": "DecisionClaudeModel",
+    "label": "DecisionClaudeModel",
+    "kind": "text",
+    "options": []
+  },
+  {
+    "group": "AIConfig",
+    "key": "DecisionCustomApiKey",
+    "label": "DecisionCustomApiKey",
+    "kind": "secret",
+    "options": []
+  },
+  {
+    "group": "AIConfig",
+    "key": "DecisionCustomBaseURL",
+    "label": "DecisionCustomBaseURL",
+    "kind": "text",
+    "options": []
+  },
+  {
+    "group": "AIConfig",
+    "key": "DecisionCustomModel",
+    "label": "DecisionCustomModel",
+    "kind": "text",
+    "options": []
+  },
+  {
+    "group": "AIConfig",
+    "key": "EnableWebSearch",
+    "label": "是否启用联网搜索",
+    "kind": "bool",
+    "options": []
+  },
+  {
+    "group": "AIConfig",
+    "key": "WebSearchProvider",
+    "label": "搜索服务提供商",
+    "kind": "enum",
+    "options": [
+      "tavily",
+      "serper",
+      "serpapi",
+      "bing"
+    ]
+  },
+  {
+    "group": "AIConfig",
+    "key": "TavilyApiKey",
+    "label": "Tavily API密钥",
+    "kind": "secret",
+    "options": []
+  },
+  {
+    "group": "AIConfig",
+    "key": "SerperApiKey",
+    "label": "Serper.dev API密钥",
+    "kind": "secret",
+    "options": []
+  },
+  {
+    "group": "AIConfig",
+    "key": "SerpApiKey",
+    "label": "SerpAPI密钥",
+    "kind": "secret",
+    "options": []
+  },
+  {
+    "group": "AIConfig",
+    "key": "EnableNewMode",
+    "label": "是否启用新版工具式调用",
+    "kind": "bool",
+    "options": []
+  },
+  {
+    "group": "AIConfig",
+    "key": "NewProtocol",
+    "label": "新版协议",
+    "kind": "enum",
+    "options": [
+      "openai-completions",
+      "openai-responses",
+      "claude"
+    ]
+  },
+  {
+    "group": "AIConfig",
+    "key": "MaxContext",
+    "label": "最大上下文 token 数",
+    "kind": "number",
+    "options": []
+  },
+  {
+    "group": "AIConfig",
+    "key": "CompressThreshold",
+    "label": "上下文压缩触发阈值百分比",
+    "kind": "number",
+    "options": []
+  },
+  {
+    "group": "AIConfig",
+    "key": "EnableHomepageEntry",
+    "label": "首页入口开关",
+    "kind": "bool",
+    "options": []
+  },
+  {
+    "group": "AIConfig",
+    "key": "EnableVideoCardEntry",
+    "label": "VideoCard入口开关",
+    "kind": "bool",
+    "options": []
+  },
+  {
+    "group": "AIConfig",
+    "key": "EnablePlayPageEntry",
+    "label": "播放页入口开关",
+    "kind": "bool",
+    "options": []
+  },
+  {
+    "group": "AIConfig",
+    "key": "EnableAIComments",
+    "label": "AI评论生成开关",
+    "kind": "bool",
+    "options": []
+  },
+  {
+    "group": "AIConfig",
+    "key": "EnableAICommentsToolMode",
+    "label": "AI评论走工具式调用",
+    "kind": "bool",
+    "options": []
+  },
+  {
+    "group": "AIConfig",
+    "key": "Temperature",
+    "label": "AI温度参数",
+    "kind": "number",
+    "options": []
+  },
+  {
+    "group": "AIConfig",
+    "key": "MaxTokens",
+    "label": "最大回复token数",
+    "kind": "number",
+    "options": []
+  },
+  {
+    "group": "AIConfig",
+    "key": "SystemPrompt",
+    "label": "自定义系统提示词",
+    "kind": "text",
+    "options": []
+  },
+  {
+    "group": "AIConfig",
+    "key": "EnableStreaming",
+    "label": "是否启用流式响应",
+    "kind": "bool",
+    "options": []
+  },
+  {
+    "group": "AIConfig",
+    "key": "DefaultMessageNoVideo",
+    "label": "无视频时的默认消息",
+    "kind": "text",
+    "options": []
+  },
+  {
+    "group": "AIConfig",
+    "key": "DefaultMessageWithVideo",
+    "label": "有视频时的默认消息",
+    "kind": "text",
+    "options": []
+  },
+  {
+    "group": "EmailConfig",
+    "key": "enabled",
+    "label": "是否启用邮件通知",
+    "kind": "bool",
+    "options": []
+  },
+  {
+    "group": "EmailConfig",
+    "key": "provider",
+    "label": "邮件发送方式",
+    "kind": "enum",
+    "options": [
+      "smtp",
+      "resend"
+    ]
+  },
+  {
+    "group": "EmailConfig",
+    "key": "smtp.host",
+    "label": "SMTP服务器地址",
+    "kind": "text",
+    "options": []
+  },
+  {
+    "group": "EmailConfig",
+    "key": "smtp.port",
+    "label": "SMTP端口",
+    "kind": "number",
+    "options": []
+  },
+  {
+    "group": "EmailConfig",
+    "key": "smtp.secure",
+    "label": "是否使用SSL/TLS",
+    "kind": "bool",
+    "options": []
+  },
+  {
+    "group": "EmailConfig",
+    "key": "smtp.user",
+    "label": "SMTP用户名",
+    "kind": "text",
+    "options": []
+  },
+  {
+    "group": "EmailConfig",
+    "key": "smtp.password",
+    "label": "SMTP密码",
+    "kind": "secret",
+    "options": []
+  },
+  {
+    "group": "EmailConfig",
+    "key": "smtp.from",
+    "label": "发件人邮箱",
+    "kind": "text",
+    "options": []
+  },
+  {
+    "group": "EmailConfig",
+    "key": "resend.apiKey",
+    "label": "Resend API Key",
+    "kind": "secret",
+    "options": []
+  },
+  {
+    "group": "EmailConfig",
+    "key": "resend.from",
+    "label": "发件人邮箱",
+    "kind": "text",
+    "options": []
+  },
+  {
+    "group": "TelegramConfig",
+    "key": "enabled",
+    "label": "是否启用 Telegram Bot",
+    "kind": "bool",
+    "options": []
+  },
+  {
+    "group": "TelegramConfig",
+    "key": "botToken",
+    "label": "Bot Token",
+    "kind": "secret",
+    "options": []
+  },
+  {
+    "group": "TelegramConfig",
+    "key": "botUsername",
+    "label": "Bot 用户名",
+    "kind": "text",
+    "options": []
+  },
+  {
+    "group": "TelegramConfig",
+    "key": "webhookSecret",
+    "label": "Webhook Secret Token",
+    "kind": "secret",
+    "options": []
+  },
+  {
+    "group": "TelegramConfig",
+    "key": "apiProxy",
+    "label": "Telegram Bot API 系统代理",
+    "kind": "text",
+    "options": []
+  },
+  {
+    "group": "TelegramConfig",
+    "key": "apiBaseUrl",
+    "label": "Telegram Bot API 反代 Base URL",
+    "kind": "text",
+    "options": []
+  },
+  {
+    "group": "TelegramConfig",
+    "key": "loginEnabled",
+    "label": "是否启用 Telegram 登录",
+    "kind": "bool",
+    "options": []
+  },
+  {
+    "group": "TelegramConfig",
+    "key": "bindingEnabled",
+    "label": "是否启用用户绑定",
+    "kind": "bool",
+    "options": []
+  },
+  {
+    "group": "TelegramConfig",
+    "key": "registrationEnabled",
+    "label": "是否启用 Telegram 注册",
+    "kind": "bool",
+    "options": []
+  },
+  {
+    "group": "TelegramConfig",
+    "key": "notificationsEnabled",
+    "label": "是否启用 Telegram 通知",
+    "kind": "bool",
+    "options": []
+  },
+  {
+    "group": "TelegramConfig",
+    "key": "defaultNotifications",
+    "label": "新绑定用户默认开启通知",
+    "kind": "bool",
+    "options": []
+  }
+]

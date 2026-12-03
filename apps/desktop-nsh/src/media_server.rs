@@ -17,33 +17,33 @@ static BASE: OnceLock<Option<String>> = OnceLock::new();
 /// Starts the server once; the answer is the URL prefix (`…/media`) or why
 /// there is none.
 pub fn start() -> Option<String> {
-    BASE.get_or_init(|| {
-        let root = media_root()?;
-        let canonical = root.canonicalize().ok()?;
-        let listener = match TcpListener::bind("127.0.0.1:0") {
-            Ok(listener) => listener,
-            Err(error) => {
-                log::warn!("demo media server could not bind: {error}");
-                return None;
-            }
-        };
-        let port = listener.local_addr().ok()?.port();
-        let root = std::sync::Arc::new(canonical);
-        {
-            let root = root.clone();
-            thread::Builder::new()
-                .name("moontv-demo-media".to_owned())
-                .spawn(move || serve(listener, root))
-                .ok()?;
+    BASE.get_or_init(|| listen_at(media_root()?)).clone()
+}
+
+pub(crate) fn listen_at(root: PathBuf) -> Option<String> {
+    let canonical = root.canonicalize().ok()?;
+    let listener = match TcpListener::bind("127.0.0.1:0") {
+        Ok(listener) => listener,
+        Err(error) => {
+            log::warn!("demo media server could not bind: {error}");
+            return None;
         }
-        let base = format!("http://127.0.0.1:{port}/media");
-        crate::logbook::event(
-            "media_server",
-            serde_json::json!({"base": base, "root": root.display().to_string()}),
-        );
-        Some(base)
-    })
-    .clone()
+    };
+    let port = listener.local_addr().ok()?.port();
+    let root = std::sync::Arc::new(canonical);
+    {
+        let root = root.clone();
+        thread::Builder::new()
+            .name("moontv-demo-media".to_owned())
+            .spawn(move || serve(listener, root))
+            .ok()?;
+    }
+    let base = format!("http://127.0.0.1:{port}/media");
+    crate::logbook::event(
+        "media_server",
+        serde_json::json!({"base": base, "root": root.display().to_string()}),
+    );
+    Some(base)
 }
 
 /// The URL prefix, when the server is running.
@@ -128,33 +128,55 @@ fn handle(mut stream: TcpStream, root: &Path) -> std::io::Result<()> {
         }
     }
     let path = target.split('?').next().unwrap_or(target);
-    let Some(relative) = path.strip_prefix("/media/") else {
-        return respond_empty(&mut stream, 404, "Not Found");
-    };
-    let Some(relative) = decode_path(relative) else {
-        return respond_empty(&mut stream, 400, "Bad Request");
-    };
-    if relative
-        .split('/')
-        .any(|segment| segment.is_empty() || segment == "." || segment == "..")
-    {
-        return respond_empty(&mut stream, 400, "Bad Request");
+    if let Some(id) = path.strip_prefix("/quality/") {
+        let Some(text) = crate::quality::manifest(id) else {
+            return respond_empty(&mut stream, 404, "Not Found");
+        };
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+            text.len()
+        )?;
+        if method == "GET" {
+            stream.write_all(text.as_bytes())?;
+        }
+        return Ok(());
     }
-    let allowed = matches!(
-        Path::new(&relative).extension().and_then(|e| e.to_str()),
-        Some("mp4" | "m3u8" | "ts" | "m4s" | "bin" | "key" | "jpg" | "png" | "webp")
-    );
-    if !allowed {
-        return respond_empty(&mut stream, 404, "Not Found");
-    }
-    let full = root.join(&relative);
-    let Ok(canonical) = full.canonicalize() else {
-        log::info!("demo media 404: {relative}");
-        return respond_empty(&mut stream, 404, "Not Found");
+    let canonical = if let Some(offline) = path.strip_prefix("/offline/") {
+        let Some(path) = crate::offline::resolve_file(offline) else {
+            return respond_empty(&mut stream, 404, "Not Found");
+        };
+        path
+    } else {
+        let Some(relative) = path.strip_prefix("/media/") else {
+            return respond_empty(&mut stream, 404, "Not Found");
+        };
+        let Some(relative) = decode_path(relative) else {
+            return respond_empty(&mut stream, 400, "Bad Request");
+        };
+        if relative
+            .split('/')
+            .any(|segment| segment.is_empty() || segment == "." || segment == "..")
+        {
+            return respond_empty(&mut stream, 400, "Bad Request");
+        }
+        let allowed = matches!(
+            Path::new(&relative).extension().and_then(|e| e.to_str()),
+            Some("mp4" | "m3u8" | "ts" | "m4s" | "bin" | "key" | "jpg" | "png" | "webp")
+        );
+        if !allowed {
+            return respond_empty(&mut stream, 404, "Not Found");
+        }
+        let full = root.join(&relative);
+        let Ok(canonical) = full.canonicalize() else {
+            log::info!("demo media 404: {relative}");
+            return respond_empty(&mut stream, 404, "Not Found");
+        };
+        if !canonical.starts_with(root) || !canonical.is_file() {
+            return respond_empty(&mut stream, 403, "Forbidden");
+        }
+        canonical
     };
-    if !canonical.starts_with(root) || !canonical.is_file() {
-        return respond_empty(&mut stream, 403, "Forbidden");
-    }
     let mut file = File::open(&canonical)?;
     let length = file.metadata()?.len();
     let mime = mime_for(&canonical);
@@ -206,7 +228,7 @@ fn respond_empty(stream: &mut TcpStream, status: u16, reason: &str) -> std::io::
     stream.write_all(response.as_bytes())
 }
 
-fn parse_range(value: &str, length: u64) -> Option<(u64, u64)> {
+pub(super) fn parse_range(value: &str, length: u64) -> Option<(u64, u64)> {
     let spec = value.strip_prefix("bytes=")?.split(',').next()?.trim();
     if length == 0 {
         return None;
@@ -261,6 +283,7 @@ fn mime_for(path: &Path) -> &'static str {
         Some("m3u8") => "application/vnd.apple.mpegurl",
         Some("ts") => "video/mp2t",
         Some("m4s") => "video/iso.segment",
+        Some("vtt") => "text/vtt",
         Some("jpg" | "jpeg") => "image/jpeg",
         Some("png") => "image/png",
         Some("webp") => "image/webp",

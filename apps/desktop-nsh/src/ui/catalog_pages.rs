@@ -1,0 +1,737 @@
+use super::*;
+use crate::discover::MediaKind;
+use crate::ui::widgets::cover_layer;
+
+#[derive(Clone, PartialEq)]
+pub struct CategoryLink {
+    pub kind: MediaKind,
+    source: String,
+    label: String,
+    id: String,
+}
+
+#[derive(Clone, Default, PartialEq)]
+pub struct Directory {
+    generation: Option<u64>,
+    pub entries: Vec<CategoryLink>,
+    pub shorts: bool,
+    lead: Vec<Work>,
+    busy: bool,
+    incomplete: bool,
+}
+
+fn classify(name: &str) -> Option<MediaKind> {
+    if source_browse::looks_like_duanju(name) {
+        return None;
+    }
+    if name.contains("动漫")
+        || name.contains("動畫")
+        || name.contains("动画")
+        || name.contains("動漫")
+    {
+        Some(MediaKind::Anime)
+    } else if name.contains("综艺") || name.contains("綜藝") {
+        Some(MediaKind::Show)
+    } else if name.ends_with("剧集")
+        || name.ends_with("劇集")
+        || name.ends_with("电视剧")
+        || name.ends_with("電視劇")
+        || [
+            "国产剧",
+            "國產劇",
+            "日韩剧",
+            "港台剧",
+            "欧美剧",
+            "韩剧",
+            "日剧",
+            "美剧",
+            "台剧",
+            "港剧",
+            "泰剧",
+        ]
+        .contains(&name)
+    {
+        Some(MediaKind::Tv)
+    } else if name.contains("电影") || name.contains("電影") || name.ends_with('片') {
+        Some(MediaKind::Movie)
+    } else {
+        None
+    }
+}
+
+fn links(site: &source_browse::Site, classes: &[source_browse::Category]) -> Vec<CategoryLink> {
+    classes
+        .iter()
+        .filter(|c| {
+            !classes
+                .iter()
+                .any(|child| child.pid == c.id && child.id != c.id)
+        })
+        .filter_map(|leaf| {
+            let mut node = leaf;
+            let mut kind = None;
+            for _ in 0..classes.len() {
+                if source_browse::looks_like_duanju(&node.name) {
+                    return None;
+                }
+                kind = classify(&node.name).or(kind);
+                if node.pid == "0" {
+                    break;
+                }
+                let Some(parent) = classes.iter().find(|c| c.id == node.pid && c.id != node.id)
+                else {
+                    break;
+                };
+                node = parent;
+            }
+            Some(CategoryLink {
+                kind: kind?,
+                source: site.key.clone(),
+                id: leaf.id.clone(),
+                label: format!("{} · {}", site.name, leaf.name),
+            })
+        })
+        .collect()
+}
+
+fn load_directory() {
+    let session = state::session().get_untracked();
+    let cache = global::<Directory>();
+    if cache.get_untracked().generation == Some(session.generation) {
+        if cache.get_untracked().busy {
+            return;
+        }
+        cache.update(|data| {
+            data.busy = session.can_browse();
+            data.incomplete = false;
+        });
+    } else {
+        cache.set(Directory {
+            generation: Some(session.generation),
+            busy: session.can_browse(),
+            ..Default::default()
+        });
+    }
+    if !session.can_browse() {
+        return;
+    }
+    let gen_id = session.generation;
+    let base = session.base.clone();
+    let token = session.token.clone();
+    if session.connected() {
+        state::spawn_global(async move {
+            let result = crate::api::duanju_sites(&base, &token).await;
+            if state::session().get_untracked().generation == gen_id {
+                cache.update(|c| c.shorts = result.is_ok_and(|sites| !sites.is_empty()));
+            }
+        });
+    }
+    state::spawn_global(async move {
+        let current = || state::session().get_untracked().generation == gen_id;
+        let result = crate::api::source_sites_scoped(&session.base, &session.token, false).await;
+        if !current() {
+            return;
+        }
+        let mut failed = result.is_err();
+        let mut remaining_pages = 12;
+        for site in result.unwrap_or_default() {
+            let classes =
+                crate::api::source_categories(&session.base, &session.token, &site.key).await;
+            if !current() {
+                return;
+            }
+            let Ok(classes) = classes else {
+                failed = true;
+                continue;
+            };
+            let rows = links(&site, &classes);
+            cache.update(|c| {
+                for row in &rows {
+                    if !c.entries.contains(row) {
+                        c.entries.push(row.clone());
+                    }
+                }
+            });
+            if cache.get_untracked().lead.len() >= 10 {
+                continue;
+            }
+            let mut kinds = std::collections::HashSet::new();
+            let (mut diverse, other): (Vec<_>, Vec<_>) =
+                rows.iter().partition(|r| kinds.insert(r.kind.key()));
+            diverse.extend(other);
+            for row in diverse.into_iter().take(4) {
+                for page_number in 1..=2 {
+                    if remaining_pages == 0 || cache.get_untracked().lead.len() >= 10 {
+                        break;
+                    }
+                    remaining_pages -= 1;
+                    let result = tokio::time::timeout(
+                        std::time::Duration::from_secs(7),
+                        crate::api::source_videos(
+                            &session.base,
+                            &session.token,
+                            &row.source,
+                            &row.id,
+                            page_number,
+                        ),
+                    )
+                    .await;
+                    if !current() {
+                        return;
+                    }
+                    match result {
+                        Ok(Ok(page)) => {
+                            let more = page_number < page.page_count;
+                            cache.update(|c| {
+                                let works = page.items.iter().map(browse_work);
+                                append_unique(&mut c.lead, works);
+                            });
+                            if !more {
+                                break;
+                            }
+                        }
+                        _ => {
+                            failed = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        cache.update(|c| {
+            c.busy = false;
+            c.incomplete = failed;
+        });
+    });
+}
+
+pub fn directory() -> Directory {
+    let session = state::session().get();
+    if global::<Directory>().get_untracked().generation != Some(session.generation) {
+        load_directory();
+    }
+    global::<Directory>().get()
+}
+
+fn append_unique(lead: &mut Vec<Work>, works: impl IntoIterator<Item = Work>) {
+    let mut keys: std::collections::HashSet<_> = lead.iter().map(Work::key).collect();
+    lead.extend(
+        works
+            .into_iter()
+            .filter(|work| keys.insert(work.key()))
+            .take(10usize.saturating_sub(lead.len())),
+    );
+}
+
+fn recommendation_count(total: usize) -> usize {
+    total.min(4)
+}
+
+pub fn home_focus() -> AnyElement {
+    let selected = signal(0usize);
+    dynamic(move || {
+        let data = directory();
+        if data.lead.is_empty() {
+            return view()
+                .flex_row()
+                .items_center()
+                .gap(px(10.))
+                .child(
+                    text(if data.busy {
+                        "正在读取频道作品…"
+                    } else if data.incomplete {
+                        "部分片源暂不可用"
+                    } else {
+                        "当前片源暂无推荐作品"
+                    })
+                    .text_color(muted()),
+                )
+                .children((!data.busy).then(|| button("刷新频道", Btn::Ghost, load_directory)))
+                .into_element();
+        }
+        let refresh = data.incomplete && !data.busy;
+        let works = data.lead;
+        let featured = works.len().min(5);
+        let i = selected.get().min(featured - 1);
+        let recommendations = &works[..recommendation_count(works.len())];
+        view()
+            .gap(px(18.))
+            .child(focus(&works[..featured], i.min(featured - 1), selected))
+            .children(refresh.then(|| button("重试未加载的频道", Btn::Ghost, load_directory)))
+            .child(trial_landscape_section(recommendations))
+            .children(data.busy.then(|| {
+                text("正在补充频道作品…")
+                    .text_size(px(12.))
+                    .text_color(muted())
+            }))
+            .into_element()
+    })
+}
+
+pub fn focus(works: &[Work], i: usize, selected: Signal<usize>) -> AnyElement {
+    let work = &works[i];
+    let open = work.clone();
+    let image_work = work.clone();
+    let blurb = if work.desc.is_empty() {
+        work.genres.join(" · ")
+    } else {
+        work.desc.clone()
+    };
+    let info = [
+        work.year.clone(),
+        work.candidates
+            .first()
+            .map(|c| c.source_name.clone())
+            .unwrap_or_default(),
+    ]
+    .into_iter()
+    .filter(|s| !s.is_empty())
+    .collect::<Vec<_>>()
+    .join("  ·  ");
+    let narrow = window().width.0 < 1180.;
+    let thumb = if narrow { 76. } else { 88. };
+    view()
+        .w_full()
+        .relative()
+        .h(px(if narrow { 344. } else { 388. }))
+        .rounded(px(14.))
+        .overflow_hidden()
+        .bg(rgb(0x292638))
+        .child(cover_layer(&image_work, true))
+        .child(
+            view()
+                .absolute()
+                .inset_0()
+                .bg_linear_to_b()
+                .gradient_from(alpha(0x12101c, 0.02))
+                .gradient_via(alpha(0x12101c, 0.17))
+                .gradient_to(alpha(0x12101c, 0.94))
+                .pointer_events(PointerEvents::None),
+        )
+        .child(
+            view()
+                .absolute()
+                .bottom(px(0.))
+                .left(px(0.))
+                .right(px(0.))
+                .px(px(22.))
+                .pb(px(18.))
+                .flex_row()
+                .items_end()
+                .gap(px(18.))
+                .child(
+                    view()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .gap(px(7.))
+                        .child(text(info).text_size(px(13.)).text_color(rgb(0xffffff)))
+                        .child(
+                            text(work.title.clone())
+                                .number_of_lines(2)
+                                .text_size(px(if narrow { 34. } else { 42. }))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(rgb(0xffffff)),
+                        )
+                        .children((!blurb.is_empty()).then(|| {
+                            text(blurb)
+                                .number_of_lines(1)
+                                .text_size(px(13.))
+                                .text_color(rgb(0xf4f0fa))
+                        }))
+                        .child(view().flex_row().child(button(
+                            "查看详情",
+                            Btn::Primary,
+                            move || state::open_detail(open.clone(), None),
+                        ))),
+                )
+                .children((works.len() > 1).then(|| {
+                    view().flex_row().gap(px(8.)).items_end().children(
+                        works.iter().take(5).enumerate().map(|(j, w)| {
+                            let title = if works.iter().filter(|v| v.title == w.title).count() > 1 {
+                                format!("{} · {}", w.title, w.year)
+                            } else {
+                                w.title.clone()
+                            };
+                            view()
+                                .w(px(thumb + 6.))
+                                .min_w(px(0.))
+                                .gap(px(4.))
+                                .focusable(true)
+                                .focus_visible(keyboard_focus)
+                                .role(AccessibilityRole::Button)
+                                .label(format!("推荐：{title}"))
+                                .accessibility_state(AccessibilityState {
+                                    selected: i == j,
+                                    ..Default::default()
+                                })
+                                .hover(|s| s.bg(alpha(0xffffff, 0.18)))
+                                .rounded(px(8.))
+                                .on_press(move || selected.set(j))
+                                .child(
+                                    view()
+                                        .p(px(2.))
+                                        .border_1()
+                                        .border_color(if j == i {
+                                            alpha(0xffffff, 1.)
+                                        } else {
+                                            alpha(0xffffff, 0.35)
+                                        })
+                                        .rounded(px(9.))
+                                        .child(poster_thumb(w, thumb)),
+                                )
+                                .child(
+                                    text(title)
+                                        .number_of_lines(1)
+                                        .truncate()
+                                        .text_size(px(11.))
+                                        .text_color(rgb(0xffffff)),
+                                )
+                        }),
+                    )
+                })),
+        )
+        .into_element()
+}
+
+pub fn poster_library() -> AnyElement {
+    dynamic(|| {
+        let items = directory().lead;
+        if items.is_empty() {
+            return view().into_element();
+        }
+        view()
+            .gap(px(12.))
+            .child(section_header(
+                "片库",
+                None,
+                Some(button("打开筛选", Btn::Ghost, state::open_discover)),
+            ))
+            .child(works_grid(items, 156., 7, false))
+            .into_element()
+    })
+}
+
+pub fn channel(kind: MediaKind) -> AnyElement {
+    let selected = signal(None::<CategoryLink>);
+    let page = signal(1usize);
+    let retry = signal(0usize);
+    let result = signal(None::<Result<source_browse::Page, String>>);
+    let seq = stored(0usize);
+    let expanded = signal(false);
+    let partial = signal(false);
+    let filters = computed(move || {
+        directory()
+            .entries
+            .into_iter()
+            .filter(|r| r.kind == kind)
+            .collect::<Vec<_>>()
+    });
+    let choice = computed(move || {
+        let rows = filters.get();
+        if let Some(row) = selected.get().filter(|r| rows.contains(r)) {
+            return vec![row];
+        }
+        // Bound the cost of the overview even on an instance with hundreds of leaf categories.
+        let mut sources = std::collections::HashSet::new();
+        let (mut first, others): (Vec<_>, Vec<_>) = rows
+            .into_iter()
+            .partition(|r| sources.insert(r.source.clone()));
+        first.extend(others);
+        first.truncate(4);
+        first
+    });
+    effect(move || {
+        let rows = choice.get();
+        let n = page.get();
+        let _ = retry.get();
+        let request = seq.get() + 1;
+        seq.replace(request);
+        result.set(None);
+        partial.set(false);
+        if rows.is_empty() {
+            return;
+        }
+        let s = state::session().get_untracked();
+        spawn(async move {
+            let mut merged = source_browse::Page::default();
+            let mut seen = std::collections::HashSet::new();
+            let mut had_page = false;
+            let mut error = None;
+            for row in rows {
+                let response =
+                    crate::api::source_videos(&s.base, &s.token, &row.source, &row.id, n).await;
+                if seq.get() != request
+                    || state::session().get_untracked().generation != s.generation
+                {
+                    return;
+                }
+                match response {
+                    Ok(data) => {
+                        had_page = true;
+                        merged.page_count = merged.page_count.max(data.page_count);
+                        if n <= data.page_count.max(1) {
+                            merged.items.extend(
+                                data.items
+                                    .into_iter()
+                                    .filter(|w| seen.insert((w.source.clone(), w.id.clone()))),
+                            );
+                        }
+                        result.set(Some(Ok(merged.clone())));
+                    }
+                    Err(e) => error = Some(e.message()),
+                }
+            }
+            if let Some(e) = error {
+                if had_page {
+                    partial.set(true);
+                } else {
+                    result.set(Some(Err(e)));
+                }
+            }
+        });
+    });
+    let cols = columns(175., 7);
+    page_scroll(
+        view()
+            .gap(px(16.))
+            .child(page_head(
+                if kind == MediaKind::Tv {
+                    "电视剧"
+                } else {
+                    kind.label()
+                },
+                "按当前实例的片源分类浏览",
+                vec![],
+            ))
+            .child(dynamic(move || {
+                let rows = filters.get();
+                let active = selected.get();
+                let label = active
+                    .as_ref()
+                    .map_or("频道精选", |r| r.label.as_str())
+                    .to_owned();
+                view()
+                    .gap(px(8.))
+                    .child(
+                        view()
+                            .flex_row()
+                            .gap(px(10.))
+                            .items_center()
+                            .child(
+                                text(label)
+                                    .text_size(px(14.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(text_color()),
+                            )
+                            .child(button(
+                                if expanded.get() {
+                                    "收起分类"
+                                } else {
+                                    "筛选片源与分类"
+                                },
+                                Btn::Secondary,
+                                move || expanded.update(|v| *v = !*v),
+                            )),
+                    )
+                    .children(expanded.get().then(|| {
+                        scroll().max_h(px(156.)).child(
+                            view()
+                                .flex_row()
+                                .flex_wrap()
+                                .gap(px(5.))
+                                .child(button(
+                                    "频道精选",
+                                    if active.is_none() {
+                                        Btn::Primary
+                                    } else {
+                                        Btn::Secondary
+                                    },
+                                    move || {
+                                        selected.set(None);
+                                        page.set(1);
+                                    },
+                                ))
+                                .children(rows.into_iter().map(|r| {
+                                    button(
+                                        r.label.clone(),
+                                        if active.as_ref() == Some(&r) {
+                                            Btn::Primary
+                                        } else {
+                                            Btn::Secondary
+                                        },
+                                        move || {
+                                            selected.set(Some(r.clone()));
+                                            page.set(1);
+                                        },
+                                    )
+                                })),
+                        )
+                    }))
+                    .children(partial.get().then(|| {
+                        button(
+                            "部分分类暂不可用 · 重试",
+                            Btn::Ghost,
+                            move || retry.update(|v| *v += 1),
+                        )
+                    }))
+                    .into_element()
+            }))
+            .child(dynamic(move || {
+                if choice.get().is_empty() {
+                    return text("当前实例未提供此频道分类")
+                        .text_color(muted())
+                        .into_element();
+                }
+                match result.get() {
+                    None => text("正在读取作品…").text_color(muted()).into_element(),
+                    Some(Err(e)) => view()
+                        .gap(px(8.))
+                        .child(text(e).text_color(danger()))
+                        .child(button("重试", Btn::Secondary, move || {
+                            retry.update(|v| *v += 1)
+                        }))
+                        .into_element(),
+                    Some(Ok(data)) => view()
+                        .gap(px(14.))
+                        .children(
+                            data.items
+                                .is_empty()
+                                .then(|| text("这个分类暂无作品").text_color(muted())),
+                        )
+                        .child(
+                            view().grid().grid_cols(cols.get()).gap(px(14.)).children(
+                                data.items
+                                    .iter()
+                                    .map(|item| work_card(&browse_work(item), None)),
+                            ),
+                        )
+                        .child(
+                            view()
+                                .flex_row()
+                                .gap(px(8.))
+                                .items_center()
+                                .children((page.get() > 1).then(|| {
+                                    button("上一页", Btn::Secondary, move || {
+                                        page.update(|n| *n -= 1)
+                                    })
+                                }))
+                                .child(text(format!("第 {} 页", page.get())).text_color(muted()))
+                                .children((page.get() < data.page_count).then(|| {
+                                    button("下一页", Btn::Secondary, move || {
+                                        page.update(|n| *n += 1)
+                                    })
+                                })),
+                        )
+                        .into_element(),
+                }
+            })),
+    )
+}
+
+pub fn following() -> AnyElement {
+    let cols = columns(398., 2);
+    page_scroll(
+        view()
+            .gap(px(18.))
+            .child(page_head(
+                "你正在追",
+                "按最近观看排序",
+                vec![button("观看历史", Btn::Secondary, || {
+                    state::go(Route::History)
+                })],
+            ))
+            .child(dynamic(move || {
+                let library = state::library().get().for_source_scope(false);
+                let mut entries = library.continue_watching();
+                let mut seen = std::collections::HashSet::new();
+                entries.retain(|entry| seen.insert(work_from_progress(entry).key()));
+                if entries.is_empty() {
+                    return empty_state(
+                        Icon::Play,
+                        "还没有待续播的作品",
+                        "观看后可从这里接着上次的位置播放。",
+                        Some(button("浏览片库", Btn::Primary, state::open_discover)),
+                    );
+                }
+                view()
+                    .grid()
+                    .grid_cols(cols.get())
+                    .gap(px(14.))
+                    .children(entries.iter().map(continue_card))
+                    .into_element()
+            })),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recommendation_count_never_shrinks_as_works_arrive() {
+        for (total, expected) in [(0, 0), (1, 1), (4, 4), (5, 4), (6, 4), (8, 4), (10, 4)] {
+            assert_eq!(recommendation_count(total), expected);
+        }
+    }
+
+    #[test]
+    fn retries_keep_existing_order_and_fill_across_duplicates() {
+        let work = |title: &str, year: &str| Work {
+            title: title.into(),
+            year: year.into(),
+            ..Default::default()
+        };
+        let mut lead = vec![work("A", "2025")];
+        append_unique(
+            &mut lead,
+            [work("A", "2025"), work("A", "2026"), work("B", "2025")],
+        );
+        assert_eq!(
+            lead.iter().map(Work::key).collect::<Vec<_>>(),
+            [work("A", "2025"), work("A", "2026"), work("B", "2025")]
+                .iter()
+                .map(Work::key)
+                .collect::<Vec<_>>()
+        );
+        append_unique(&mut lead, (0..20).map(|i| work(&i.to_string(), "2025")));
+        assert_eq!(lead.len(), 10);
+    }
+
+    #[test]
+    fn only_supported_leaf_channels_from_this_source() {
+        let row = |id: &str, name: &str, pid: &str| source_browse::Category {
+            id: id.into(),
+            name: name.into(),
+            pid: pid.into(),
+        };
+        let site = source_browse::Site {
+            key: "native-test".into(),
+            ..Default::default()
+        };
+        let categories = [
+            row("1", "电影", "0"),
+            row("2", "剧情", "1"),
+            row("3", "剧集", "0"),
+            row("4", "动漫", "0"),
+            row("5", "综艺", "0"),
+            row("6", "短剧", "3"),
+            row("7", "剧情", "0"),
+        ];
+        let actual = links(&site, &categories);
+        assert_eq!(
+            actual
+                .iter()
+                .map(|r| (r.id.as_str(), r.kind))
+                .collect::<Vec<_>>(),
+            vec![
+                ("2", MediaKind::Movie),
+                ("4", MediaKind::Anime),
+                ("5", MediaKind::Show)
+            ]
+        );
+        assert!(actual.iter().all(|row| row.source == "native-test"));
+        assert_eq!(classify("欧美剧"), Some(MediaKind::Tv));
+        assert_eq!(classify("喜剧片"), Some(MediaKind::Movie));
+        assert_eq!(classify("独家"), None);
+    }
+}

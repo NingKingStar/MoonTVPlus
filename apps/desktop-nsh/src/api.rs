@@ -8,7 +8,113 @@ use crate::{
     source_browse::{self, Category, DuanjuSite, Page, Site},
 };
 use serde_json::Value;
+#[derive(Clone, Debug, PartialEq, serde::Deserialize)]
+pub struct Notification {
+    pub id: String,
+    pub title: String,
+    pub message: String,
+    pub timestamp: u64,
+    pub read: bool,
+    #[serde(rename = "type", default)]
+    pub kind: String,
+    #[serde(default)]
+    pub metadata: Value,
+}
+impl Notification {
+    pub fn updated_work(&self) -> Option<crate::model::Work> {
+        if self.kind != "favorite_update" {
+            return None;
+        }
+        let get = |key: &str| {
+            self.metadata[key]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_owned)
+        };
+        let candidate = Candidate {
+            source: get("source")?,
+            id: get("id")?,
+            title: get("title")?,
+            ..Default::default()
+        };
+        crate::model::Work::from_candidates(vec![candidate])
+    }
+}
+
+pub fn unread_favorite_updates(rows: &[Notification]) -> std::collections::BTreeMap<String, u64> {
+    let mut updates = std::collections::BTreeMap::<String, u64>::new();
+    for n in rows
+        .iter()
+        .filter(|n| !n.read && n.kind == "favorite_update")
+    {
+        let m = &n.metadata;
+        if let (Some(source), Some(id), Some(old), Some(new)) = (
+            m["source"].as_str(),
+            m["id"].as_str(),
+            m["old_episodes"].as_u64(),
+            m["new_episodes"].as_u64(),
+        ) && new > old
+        {
+            let total = updates.entry(format!("{source}+{id}")).or_default();
+            *total = (*total).max(new);
+        }
+    }
+    updates
+}
+
+#[derive(Clone)]
+pub enum NotificationAction {
+    Read(String),
+    Delete(String),
+    Clear,
+}
+
+pub async fn notifications(base: &str, token: &str) -> Result<Vec<Notification>, ApiError> {
+    #[derive(serde::Deserialize)]
+    struct Inbox {
+        notifications: Vec<Notification>,
+    }
+    let response = send(request(api_url(base, "api/notifications"), token), 20).await?;
+    let mut inbox: Inbox = serde_json::from_str(response.text())
+        .map_err(|_| ApiError::BadResponse("通知列表格式异常".into()))?;
+    inbox
+        .notifications
+        .sort_by_key(|n| std::cmp::Reverse(n.timestamp));
+    Ok(inbox.notifications)
+}
+
+pub async fn change_notification(
+    base: &str,
+    token: &str,
+    action: NotificationAction,
+) -> Result<(), ApiError> {
+    let body = match action {
+        NotificationAction::Read(id) => {
+            serde_json::json!({"action":"mark_read","notificationId":id})
+        }
+        NotificationAction::Delete(id) => {
+            serde_json::json!({"action":"delete","notificationId":id})
+        }
+        NotificationAction::Clear => serde_json::json!({"action":"clear_all"}),
+    };
+    let mut req = request(api_url(base, "api/notifications"), token);
+    req.method = "POST".into();
+    req.headers
+        .push(("Content-Type".into(), "application/json".into()));
+    req.body = body.to_string().into_bytes();
+    let response = parse_json(&send(req, 20).await?)?;
+    if response["message"].is_string() {
+        Ok(())
+    } else {
+        Err(ApiError::BadResponse("实例未确认通知操作".into()))
+    }
+}
+
 pub struct Login {
+    pub chat: crate::ai_chat::Access,
+    pub storage: String,
+    pub tv_mode: bool,
+    pub server_downloads: bool,
     pub token: String,
     pub username: String,
 }
@@ -74,7 +180,11 @@ pub fn progress_payload(e: &ProgressEntry) -> Result<Value, ApiError> {
     validate_key(&e.key)?;
     if !e.position.is_finite()
         || !e.duration.is_finite()
-        || e.duration <= 0.0
+        || (e.duration <= 0.0
+            && !(e.duration == 0.0
+                && e.position == 0.0
+                && crate::live::station_key(&e.source, &e.id).is_some()
+                && e.wire["origin"] == "live"))
         || e.position < 0.0
         || e.title.is_empty()
         || e.source_name.is_empty()
@@ -97,15 +207,13 @@ pub fn progress_from_map(base: &str, map: &Value) -> Result<Vec<ProgressEntry>, 
         .ok_or_else(|| ApiError::BadResponse("历史列表不是对象".into()))?;
     let mut out = Vec::new();
     for (key, v) in map {
-        if validate_key(key).is_err() || v["origin"] == "live" {
+        if validate_key(key).is_err() {
             continue;
         }
         let (source, id) = key.split_once('+').unwrap();
         // The record table has no `origin` column, so live TV entries stored by
         // the web client are only recognisable by their `live_` source prefix.
-        if source.starts_with("live_") {
-            continue;
-        }
+        let live = crate::live::station_key(source, id).is_some();
         let index = v["index"].as_u64().unwrap_or(0);
         if index == 0 || string(v, "title").is_empty() {
             continue;
@@ -114,7 +222,7 @@ pub fn progress_from_map(base: &str, map: &Value) -> Result<Vec<ProgressEntry>, 
         let year = string(v, "year");
         let position = v["play_time"].as_f64().unwrap_or(0.0);
         let duration = v["total_time"].as_f64().unwrap_or(0.0);
-        if duration <= 0.0 || position < 0.0 {
+        if (!live && duration <= 0.0) || duration < 0.0 || position < 0.0 {
             continue;
         }
         out.push(ProgressEntry {
@@ -126,7 +234,11 @@ pub fn progress_from_map(base: &str, map: &Value) -> Result<Vec<ProgressEntry>, 
             poster: resolve_url(base, &string(v, "cover")),
             source_name: string(v, "source_name"),
             episode_index: index as usize - 1,
-            episode_title: format!("第 {index} 集"),
+            episode_title: if live {
+                "直播".into()
+            } else {
+                format!("第 {index} 集")
+            },
             position,
             duration,
             total_episodes: v["total_episodes"].as_u64().unwrap_or(0) as usize,
@@ -140,13 +252,28 @@ pub fn progress_from_map(base: &str, map: &Value) -> Result<Vec<ProgressEntry>, 
     Ok(out)
 }
 pub async fn playrecords(base: &str, token: &str) -> Result<Vec<ProgressEntry>, ApiError> {
+    Ok(record_snapshot(base, token).await?.0)
+}
+pub(crate) type LibrarySnapshot<T> = (Vec<T>, std::collections::HashSet<String>);
+pub(crate) async fn record_snapshot(
+    base: &str,
+    token: &str,
+) -> Result<LibrarySnapshot<ProgressEntry>, ApiError> {
     if !sync_supported() {
         return Err(ApiError::Unsupported(
             "此实例为 localstorage 模式，收藏与观看记录仅保存在本机".into(),
         ));
     }
     let v = parse_json(&send(request(api_url(base, "api/playrecords"), token), 20).await?)?;
-    progress_from_map(base, &v)
+    let rows = progress_from_map(base, &v)?;
+    Ok((
+        rows,
+        v.as_object()
+            .expect("validated record map")
+            .keys()
+            .cloned()
+            .collect(),
+    ))
 }
 pub async fn save_progress(base: &str, token: &str, e: &ProgressEntry) -> Result<(), ApiError> {
     if !sync_supported() {
@@ -268,6 +395,23 @@ pub(crate) fn candidate_from(
             kind
         }
     };
+    let subtitle_tracks = match value.get("subtitles").and_then(Value::as_array) {
+        Some(episodes) => episodes
+            .iter()
+            .map(|episode| {
+                episode
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|item| source_subtitle(base, item))
+                    .collect()
+            })
+            .collect(),
+        None => fallback
+            .filter(|candidate| candidate.episodes == episodes)
+            .map(|c| c.subtitle_tracks.clone())
+            .unwrap_or_default(),
+    };
     let remarks = string(value, "vod_remarks");
     Some(Candidate {
         source,
@@ -279,6 +423,8 @@ pub(crate) fn candidate_from(
         desc,
         kind,
         remarks,
+        subtitle_tracks,
+        special: fallback.is_some_and(|c| c.special),
         episodes,
         episode_titles,
         proxy_mode: boolean(value, "proxyMode"),
@@ -287,16 +433,77 @@ pub(crate) fn candidate_from(
     })
 }
 
+fn source_subtitle(base: &str, item: &Value) -> Option<crate::model::SubtitleSource> {
+    for (url_key, format_key) in [("url", "format"), ("fallbackUrl", "fallbackFormat")] {
+        let raw = string(item, url_key);
+        if raw.trim().is_empty() {
+            continue;
+        }
+        let Ok(url) = url::Url::parse(&resolve_url(base, &raw)) else {
+            continue;
+        };
+        if !matches!(url.scheme(), "http" | "https")
+            || !url.username().is_empty()
+            || url.password().is_some()
+        {
+            continue;
+        }
+        let declared = string(item, format_key).to_ascii_lowercase();
+        let extension = url
+            .path()
+            .rsplit_once('.')
+            .map(|(_, s)| s)
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let format = if declared.is_empty() {
+            &extension
+        } else {
+            &declared
+        };
+        let vtt = match format.as_str() {
+            "webvtt" | "vtt" => true,
+            "srt" | "subrip" | "pgs" | "sup" | "hdmv_pgs_subtitle" => false,
+            "ass" | "ssa" if crate::ass::available() => false,
+            _ => continue,
+        };
+        let label = item["label"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .or(item["language"].as_str())
+            .unwrap_or("来源字幕");
+        return Some(crate::model::SubtitleSource {
+            label: label.into(),
+            url: url.to_string(),
+            vtt,
+            styled: matches!(format.as_str(), "ass" | "ssa"),
+            bitmap: matches!(format.as_str(), "pgs" | "sup" | "hdmv_pgs_subtitle"),
+        });
+    }
+    None
+}
+
 pub async fn login(base: &str, username: &str, password: &str) -> Result<Login, ApiError> {
+    let login = authenticate(base, username, password).await?;
+    transport::install(base, &login.token, &login.storage);
+    Ok(login)
+}
+
+pub async fn authenticate(base: &str, username: &str, password: &str) -> Result<Login, ApiError> {
     let config = server_config(base).await?;
     if config["LoginRequireTurnstile"].as_bool() == Some(true) {
         return Err(ApiError::Unsupported(
-            "此实例要求浏览器人机验证；原生安全回传尚未验证，不能绕过".into(),
+            "此实例要求浏览器人机验证，请使用扫码登录，在实例网页完成验证并确认".into(),
         ));
     }
     let storage = config["StorageType"]
         .as_str()
         .ok_or_else(|| ApiError::BadResponse("配置缺少 StorageType".into()))?;
+    if storage != "localstorage" && username.trim().is_empty() {
+        return Err(ApiError::BadResponse("请输入实例用户名".into()));
+    }
+    if password.is_empty() && storage != "localstorage" {
+        return Err(ApiError::BadResponse("请输入密码".into()));
+    }
     let url = api_url(base, "api/login");
     let body = serde_json::json!({"username": username, "password": password}).to_string();
     let mut request = request(url, "");
@@ -309,6 +516,11 @@ pub async fn login(base: &str, username: &str, password: &str) -> Result<Login, 
     let value = parse_json(&response)?;
     let ok = value.get("ok").and_then(Value::as_bool).unwrap_or(false);
     let token = string(&value, "token");
+    if ok && token.is_empty() && storage == "localstorage" {
+        return Err(ApiError::Unsupported(
+            "实例未设置访问密码，不能建立有身份的桌面会话。请先在实例配置访问密码。".into(),
+        ));
+    }
     if !ok || token.is_empty() {
         return Err(ApiError::Unauthorized);
     }
@@ -323,15 +535,78 @@ pub async fn login(base: &str, username: &str, password: &str) -> Result<Login, 
         "login",
         serde_json::json!({"base": logbook::safe_url(base), "user": crate::model::short_hash(&name)}),
     );
-    transport::install(base, &token, storage);
     Ok(Login {
+        chat: crate::ai_chat::Access::from_config(&config),
+        storage: storage.into(),
+        tv_mode: config["TVModeEnabled"].as_bool().unwrap_or(true),
+        server_downloads: config["EnableOfflineDownload"] == true,
         token,
         username: name,
     })
 }
 
+async fn guest_catalog(base: &str, query: &str) -> Result<Value, ApiError> {
+    let response = send(
+        request(api_url(base, &format!("api/guest-catalog?{query}")), ""),
+        20,
+    )
+    .await?;
+    parse_json(&response)
+}
+
+pub async fn guest_search(base: &str, q: &str) -> Result<Vec<Candidate>, ApiError> {
+    let data = guest_catalog(base, &format!("op=search&q={}", encode_query(q))).await?;
+    Ok(data["results"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|v| guest_candidate(base, v))
+        .collect())
+}
+
+fn guest_candidate(base: &str, value: &Value) -> Option<Candidate> {
+    let mut candidate = candidate_from(base, value, None)?;
+    candidate.episodes.clear();
+    candidate.episode_headers.clear();
+    Some(candidate)
+}
+
+pub async fn guest_detail(base: &str, source: &str, id: &str) -> Result<Candidate, ApiError> {
+    let value = guest_catalog(
+        base,
+        &format!(
+            "op=detail&source={}&id={}",
+            encode_query(source),
+            encode_query(id)
+        ),
+    )
+    .await?;
+    guest_candidate(base, &value)
+        .ok_or_else(|| ApiError::BadResponse("Missing public detail".into()))
+}
+
 pub async fn search(base: &str, token: &str, query: &str) -> Result<Vec<Candidate>, ApiError> {
-    let url = api_url(base, &format!("api/search?q={}", encode_query(query)));
+    search_scoped(base, token, query, false).await
+}
+pub async fn search_scoped(
+    base: &str,
+    token: &str,
+    query: &str,
+    special: bool,
+) -> Result<Vec<Candidate>, ApiError> {
+    let allowed = if special {
+        Some(source_sites_scoped(base, token, true).await?)
+    } else {
+        None
+    };
+    let url = api_url(
+        base,
+        &format!(
+            "api/search?q={}&special={}",
+            encode_query(query),
+            u8::from(special)
+        ),
+    );
     let response = send(request(url, token), 20).await?;
     let value = parse_json(&response)?;
     let Some(results) = value.get("results").and_then(Value::as_array) else {
@@ -340,6 +615,15 @@ pub async fn search(base: &str, token: &str, query: &str) -> Result<Vec<Candidat
     let candidates: Vec<Candidate> = results
         .iter()
         .filter_map(|item| candidate_from(base, item, None))
+        .filter(|c| {
+            allowed
+                .as_ref()
+                .is_none_or(|sites| sites.iter().any(|s| s.key == c.source))
+        })
+        .map(|mut c| {
+            c.special = special;
+            c
+        })
         .collect();
     logbook::event(
         "search",
@@ -461,8 +745,29 @@ fn source_error(what: &str, error: ApiError) -> ApiError {
 
 /// Sources the signed-in account may browse.
 pub async fn source_sites(base: &str, token: &str) -> Result<Vec<Site>, ApiError> {
+    source_sites_scoped(base, token, false).await
+}
+pub async fn source_sites_scoped(
+    base: &str,
+    token: &str,
+    special: bool,
+) -> Result<Vec<Site>, ApiError> {
+    if token.is_empty() && !special && crate::state::public_catalog_base(base) {
+        return source_browse::parse_sites(&guest_catalog(base, "op=sources").await?)
+            .map_err(ApiError::BadResponse);
+    }
     let response = send(
-        request(api_url(base, "api/source-search/sources"), token),
+        request(
+            api_url(
+                base,
+                if special {
+                    "api/source-search/sources?special=1"
+                } else {
+                    "api/source-search/sources"
+                },
+            ),
+            token,
+        ),
         20,
     )
     .await
@@ -475,12 +780,26 @@ pub async fn source_categories(
     token: &str,
     source: &str,
 ) -> Result<Vec<Category>, ApiError> {
+    source_categories_scoped(base, token, source, false).await
+}
+pub async fn source_categories_scoped(
+    base: &str,
+    token: &str,
+    source: &str,
+    special: bool,
+) -> Result<Vec<Category>, ApiError> {
+    if token.is_empty() && !special && crate::state::public_catalog_base(base) {
+        let query = format!("op=categories&source={}", encode_query(source));
+        return source_browse::parse_categories(&guest_catalog(base, &query).await?)
+            .map_err(ApiError::BadResponse);
+    }
+    let special_param = u8::from(special);
     let response = send(
         request(
             api_url(
                 base,
                 &format!(
-                    "api/source-search/categories?source={}",
+                    "api/source-search/categories?source={}&special={special_param}",
                     encode_query(source)
                 ),
             ),
@@ -500,12 +819,32 @@ pub async fn source_videos(
     category: &str,
     page: usize,
 ) -> Result<Page, ApiError> {
+    source_videos_scoped(base, token, source, category, page, false).await
+}
+pub async fn source_videos_scoped(
+    base: &str,
+    token: &str,
+    source: &str,
+    category: &str,
+    page: usize,
+    special: bool,
+) -> Result<Page, ApiError> {
+    if token.is_empty() && !special && crate::state::public_catalog_base(base) {
+        let query = format!(
+            "op=videos&source={}&categoryId={}&page={page}",
+            encode_query(source),
+            encode_query(category)
+        );
+        return source_browse::parse_page(base, &guest_catalog(base, &query).await?)
+            .map_err(ApiError::BadResponse);
+    }
+    let special_param = u8::from(special);
     let response = send(
         request(
             api_url(
                 base,
                 &format!(
-                    "api/source-search/videos?source={}&categoryId={}&page={page}",
+                    "api/source-search/videos?source={}&categoryId={}&page={page}&special={special_param}",
                     encode_query(source),
                     encode_query(category)
                 ),
@@ -526,12 +865,23 @@ pub async fn source_search(
     keyword: &str,
     page: usize,
 ) -> Result<Page, ApiError> {
+    source_search_scoped(base, token, source, keyword, page, false).await
+}
+pub async fn source_search_scoped(
+    base: &str,
+    token: &str,
+    source: &str,
+    keyword: &str,
+    page: usize,
+    special: bool,
+) -> Result<Page, ApiError> {
+    let special_param = u8::from(special);
     let response = send(
         request(
             api_url(
                 base,
                 &format!(
-                    "api/source-search/search?source={}&keyword={}&page={page}",
+                    "api/source-search/search?source={}&keyword={}&page={page}&special={special_param}",
                     encode_query(source),
                     encode_query(keyword)
                 ),
@@ -618,9 +968,10 @@ pub async fn detail(
     let url = api_url(
         base,
         &format!(
-            "api/source-detail?source={}&id={}",
+            "api/source-detail?source={}&id={}&special={}",
             encode_query(source),
-            encode_query(id)
+            encode_query(id),
+            u8::from(fallback.is_some_and(|c| c.special))
         ),
     );
     let response = send(request(url, token), 20).await?;
@@ -640,6 +991,12 @@ pub async fn detail(
 
 /// The instance's favorites, keyed by `source+id`, as local entries.
 pub async fn favorites(base: &str, token: &str) -> Result<Vec<FavoriteEntry>, ApiError> {
+    Ok(favorite_snapshot(base, token).await?.0)
+}
+pub(crate) async fn favorite_snapshot(
+    base: &str,
+    token: &str,
+) -> Result<LibrarySnapshot<FavoriteEntry>, ApiError> {
     let response = send(request(api_url(base, "api/favorites"), token), 20).await?;
     let value = parse_json(&response)?;
     let Some(map) = value.as_object() else {
@@ -693,7 +1050,7 @@ pub async fn favorites(base: &str, token: &str) -> Result<Vec<FavoriteEntry>, Ap
         });
     }
     entries.sort_by_key(|e| std::cmp::Reverse(e.saved_at));
-    Ok(entries)
+    Ok((entries, map.keys().cloned().collect()))
 }
 
 pub async fn save_favorite(base: &str, token: &str, entry: &FavoriteEntry) -> Result<(), ApiError> {
@@ -711,6 +1068,42 @@ pub async fn save_favorite(base: &str, token: &str, entry: &FavoriteEntry) -> Re
         Ok(())
     } else {
         Err(ApiError::BadResponse("实例没有确认收藏保存".to_owned()))
+    }
+}
+
+pub async fn delete_library_selection(
+    base: &str,
+    token: &str,
+    list: crate::model::LibraryList,
+    selection: &crate::model::LibrarySelection,
+) -> Result<Vec<String>, ApiError> {
+    let keys: Vec<_> = selection.keys().collect();
+    if keys.is_empty() {
+        return Err(ApiError::BadResponse("请选择要删除的记录".into()));
+    }
+    for key in &keys {
+        validate_key(key)?;
+    }
+    let path = match list {
+        crate::model::LibraryList::History => "api/playrecords",
+        crate::model::LibraryList::Favorites => "api/favorites",
+    };
+    let mut req = request(api_url(base, path), token);
+    req.method = "DELETE".into();
+    req.headers
+        .push(("Content-Type".into(), "application/json".into()));
+    req.body = serde_json::json!({"keys":keys,"expected":selection})
+        .to_string()
+        .into_bytes();
+    let response = parse_json(&send(req, 20).await?)?;
+    if response["success"] == true {
+        if let Some(rows) = response.get("retained") {
+            return serde_json::from_value(rows.clone())
+                .map_err(|_| ApiError::BadResponse("删除回执格式异常".into()));
+        }
+        Ok(Vec::new())
+    } else {
+        Err(ApiError::BadResponse("实例未确认删除".into()))
     }
 }
 
@@ -761,13 +1154,20 @@ mod tests {
         let value = serde_json::json!({
             "id": 42, "source": "src", "title": "片名", "year": 2024,
             "poster": "/p.jpg", "episodes": ["a.m3u8", "b.m3u8"],
-            "episodes_titles": ["一", "二"], "proxyMode": true
+            "episodes_titles": ["一", "二"], "proxyMode": true,
+            "subtitles": [[], [{"label":"中文", "format":"unknown", "url":"origin.other", "fallbackUrl":"tracks/sub.vtt", "fallbackFormat":"vtt"}]]
         });
         let candidate = candidate_from("https://tv.example/moon/", &value, None).unwrap();
         assert_eq!(candidate.id, "42");
         assert_eq!(candidate.year, "2024");
         assert_eq!(candidate.poster, "https://tv.example/p.jpg");
         assert_eq!(candidate.episodes.len(), 2);
+        assert!(candidate.subtitle_tracks[0].is_empty());
+        assert_eq!(
+            candidate.subtitle_tracks[1][0].url,
+            "https://tv.example/moon/tracks/sub.vtt"
+        );
+        assert!(candidate.subtitle_tracks[1][0].vtt);
         assert!(candidate.proxy_mode);
     }
 

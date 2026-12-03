@@ -70,7 +70,7 @@ impl AnimeTab {
 
 /// One card. `rate` stays empty when the source has no score; the UI never
 /// invents one.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize)]
 pub struct Item {
     pub id: String,
     pub title: String,
@@ -595,6 +595,82 @@ pub fn parse_calendar(base: &str, value: &Value) -> Result<Vec<Day>, String> {
             Some(Day { en, cn, items })
         })
         .collect())
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Schedule {
+    pub season: String,
+    pub days: Vec<(String, Vec<ScheduleSlot>)>,
+}
+
+pub type ScheduleSlot = (String, Vec<Item>);
+
+pub fn parse_schedule(base: &str, value: &Value) -> Result<Schedule, String> {
+    let season = match value["season"].as_str() {
+        Some("winter") => "冬季",
+        Some("spring") => "春季",
+        Some("summer") => "夏季",
+        Some("fall") => "秋季",
+        _ => return Err("放送季度未知".into()),
+    };
+    let year = value["year"].as_u64().ok_or("缺少放送年份")?;
+    let days = value["days"].as_array().ok_or("缺少放送日程")?;
+    let items = |values: &Value| -> Result<Vec<Item>, String> {
+        let items = values.as_array().ok_or("缺少放送节目列表")?;
+        Ok(items
+            .iter()
+            .filter_map(|v| {
+                let title = v["name_cn"]
+                    .as_str()
+                    .filter(|v| !v.trim().is_empty())
+                    .or(v["name"].as_str())?
+                    .trim();
+                if title.is_empty() {
+                    return None;
+                }
+                let poster = v["images"]["large"]
+                    .as_str()
+                    .or(v["images"]["common"].as_str())
+                    .unwrap_or("");
+                Some(Item {
+                    id: text(v, "id"),
+                    title: title.into(),
+                    poster: resolve_url(base, poster),
+                    rate: text(v, "rating"),
+                    year: text(v, "air_date").chars().take(4).collect(),
+                    kind: "番剧".into(),
+                    ..Default::default()
+                })
+            })
+            .collect())
+    };
+    let mut result = Schedule {
+        season: format!("{year} 年 · {season}"),
+        days: vec![],
+    };
+    let mut seen = std::collections::HashSet::new();
+    for day in days {
+        let mut slots = vec![];
+        for slot in day["slots"].as_array().ok_or("缺少放送时段")? {
+            slots.push((text(slot, "time"), items(&slot["items"])?));
+        }
+        let unknown = items(&day["unknown"])?;
+        seen.extend(unknown.iter().map(|item| item.id.clone()));
+        if !unknown.is_empty() {
+            slots.push(("时间待定".into(), unknown));
+        }
+        result.days.push((text(day, "cn"), slots));
+    }
+    let extra = items(&value["unknown"])?
+        .into_iter()
+        .filter(|item| !seen.contains(&item.id))
+        .collect::<Vec<_>>();
+    if !extra.is_empty() {
+        result
+            .days
+            .push(("星期待定".into(), vec![("时间待定".into(), extra)]));
+    }
+    Ok(result)
 }
 
 pub fn weekday_order() -> [&'static str; 7] {
@@ -1138,5 +1214,17 @@ mod tests {
         let ms = 1_795_478_400_000.0; // 2026-11-24T00:00:00Z
         assert_eq!(weekday_from_unix_ms(ms), 1);
         assert_eq!(weekday_order()[1], "tuesday");
+    }
+    #[test]
+    fn schedule_retains_unknown_slots_and_weekdays_without_duplicates() {
+        let show = serde_json::json!({"name_cn":"回声","id":"42","images":{}});
+        let unknown = serde_json::json!({"name":"待公布","id":"43"});
+        let raw = serde_json::json!({"season":"winter","year":2026,"days":[{"cn":"周一","slots":[{"time":"21:30","items":[show]}],"unknown":[unknown]}],"unknown":[unknown,{"name":"未定星期","id":"44"}]});
+        let s = parse_schedule("http://localhost/", &raw).unwrap();
+        assert_eq!(s.season, "2026 年 · 冬季");
+        assert_eq!(s.days[0].1[0].0, "21:30");
+        assert_eq!(s.days[0].1[1].1[0].id, "43");
+        assert_eq!(s.days[1].1[0].1.len(), 1);
+        assert_eq!(s.days[1].1[0].1[0].id, "44");
     }
 }

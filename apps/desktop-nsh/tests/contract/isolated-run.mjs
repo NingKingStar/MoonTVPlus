@@ -123,12 +123,13 @@ async function waitForOk(url, timeoutMs, label) {
   throw new Error(`${label} did not answer within ${timeoutMs} ms (${last})`);
 }
 
-async function startNext(port, env) {
+async function startNext(port, env, socket = false) {
   const nextBin = path.join(repoRoot, 'node_modules', 'next', 'dist', 'bin', 'next');
   if (!existsSync(nextBin)) throw new Error(`next binary not found: ${nextBin}`);
-  const child = spawn(process.execPath, [nextBin, 'dev', '-p', String(port), '-H', '127.0.0.1'], {
+  const args = socket ? ['--require',path.join(import.meta.dirname,'tv-loopback.cjs'),path.join(repoRoot,'server.js')] : [nextBin, 'dev', '-p', String(port), '-H', '127.0.0.1'];
+  const child = spawn(process.execPath, args, {
     cwd: repoRoot,
-    env,
+    env: socket ? {...env, HOSTNAME:'127.0.0.1', PORT:String(port)} : env,
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   pipeTo(path.join(logDir, `next-${port}.log`), child);
@@ -153,7 +154,7 @@ function client(base) {
     } else if (options.text !== undefined) {
       body = options.text;
     }
-    const response = await fetch(url, { method, headers, body, redirect: 'manual' });
+    const response = await fetch(url, { method, headers, body, redirect: 'manual', signal: options.timeout ? AbortSignal.timeout(options.timeout) : undefined });
     const text = await response.text();
     let parsed;
     try {
@@ -270,9 +271,23 @@ function configureDatabase() {
     },
   ];
   config.SpecialSourceApis = [];
+  config.SiteConfig.LocalSettingsSyncMode='auto';
+  config.LiveConfig = [{ key: 'fixture-live', name: '测试直播', url: `${fixture.base}/live/channels.m3u`, from: 'custom', proxyMode: 'full' }];
+  config.WebLiveEnabled = true;
+  config.WebLiveConfig = [{key:"fixture-room", name:"本地直播间", platform:"fixture-offline", roomId:"test", from:"custom"}];
+  config.AIConfig = { ...config.AIConfig, EnableDecisionModel:false, EnablePlayPageEntry:true, EnableAIComments:false, Enabled: true, EnableNewMode: true, NewProtocol:'openai-completions',
+    OpenAIBaseURL: fixture.base+'/model/v1', OpenAIApiKey:'fixture-only', OpenAIModel:'fixture',
+    EnableStreaming:true,EnableHomepageEntry:true,EnableVideoCardEntry:true,EnableWebSearch:false };
   config.ClientAdSourceApis = ['fixture-a'];
   if (config.SiteConfig) {
     config.SiteConfig.LoginRequireTurnstile = false;
+    config.SiteConfig.EnableRegistration = true;
+    config.SiteConfig.DanmakuApiBase = `${fixture.base}/dm`;
+    config.SiteConfig.DanmakuSourceType = 'custom';
+    config.SiteConfig.DanmakuApiToken = '';
+    config.SiteConfig.RegistrationRequireTurnstile = false;
+    config.SiteConfig.RequireRegistrationInviteCode = true;
+    config.SiteConfig.RegistrationInviteCode = 'local-invite-only';
     config.SiteConfig.SearchDownstreamMaxPage = 2;
     // The Bangumi calendar is proxied through this base URL; point it at the
     // controlled fixture so the isolated run never calls bgm.tv.
@@ -280,6 +295,7 @@ function configureDatabase() {
     config.SiteConfig.BangumiProxy = '';
     config.SiteConfig.BangumiDataSource = 'server-proxy';
   }
+  config.UserConfig.Users = [{ username:'legacy-oidc-reader', role:'user', banned:false, oidcSub:'fixture-legacy-sub', tags:['legacy-group'], enabledApis:['fixture-a'] }];
   const payload = JSON.stringify(config);
   if (row) {
     db.prepare('UPDATE admin_config SET config = ? WHERE id = 1').run(payload);
@@ -296,6 +312,14 @@ function configureDatabase() {
        (username, password_hash, role, created_at, playrecord_migrated, favorite_migrated, skip_migrated, banned)
      VALUES (?, ?, 'user', ?, 1, 1, 1, 1)`
   ).run(SECOND_USER, hash, Date.now());
+  db.prepare("INSERT INTO users (username,password_hash,role,created_at) VALUES (?,?, 'user',?)")
+    .run('fixture-tg-reader', hash, Date.now());
+  db.prepare('UPDATE users SET tags=? WHERE username=?').run(JSON.stringify(['fixture-no-media-grant']), 'fixture-tg-reader');
+  const bind = db.prepare('INSERT INTO telegram_bindings (username,telegram_user_id,chat_id,notifications_enabled,bound_at,updated_at) VALUES (?,?,?,1,?,?)');
+  for (const [name,id] of [[USERNAME,'10001'],['fixture-tg-reader','10002']]) bind.run(name,id,id,Date.now(),Date.now());
+  const inbox = db.prepare('INSERT INTO notifications (id,username,type,title,message,timestamp,read,metadata) VALUES (?,?,?,?,?,?,?,?)');
+  inbox.run('fixture-release',USERNAME,'favorite_update','收藏更新','测试第二集已上线',Date.now(),0,JSON.stringify({source:'fixture-a',id:'1001',title:'回声档案',old_episodes:1,new_episodes:2}));
+  inbox.run('fixture-info',USERNAME,'system','测试公告','临时实例消息',Date.now()-1000,0,'{}');
   db.close();
   return { sources: config.SourceConfig.map((s) => s.key), bannedUser: SECOND_USER };
 }
@@ -353,10 +377,19 @@ async function main() {
     NEXT_PUBLIC_STORAGE_TYPE: 'd1',
     NEXT_PUBLIC_SITE_NAME: 'MoonTVPlus NSH Contract',
     SQLITE_DB_PATH: dbPath,
+    ...Object.fromEntries(['ACGRIP','MIKAN','DMHY','NYAA'].map(key => ['MOONTV_ACG_'+key+'_ORIGIN', fixture.base.replace(/\/$/,'')])),
+    CONFIG_SUBSCRIPTION_URL: '',
+    CONFIG_SUBSCRIPTION_PROXY: '',
+    INIT_CONFIG: '',
+    NEXT_PUBLIC_ENABLE_OFFLINE_DOWNLOAD: 'true',
+    ENABLE_TVBOX_SUBSCRIBE: 'true',
+    ENABLE_TV_MODE: 'true',
+    OFFLINE_DOWNLOAD_DIR: path.join(runDir, 'download-fixtures'),
     USERNAME,
     PASSWORD,
     NEXT_TELEMETRY_DISABLED: '1',
     NODE_ENV: 'development',
+    ...(process.env.MOONTV_GUEST_CONTRACT === '1' ? {DESKTOP_GUEST_SOURCE_KEYS: 'fixture-a'} : {}),
   };
 
   // 2. isolated database from the repository's own migrations
@@ -376,14 +409,90 @@ async function main() {
   const patched = configureDatabase();
   note(`configured sources: ${patched.sources.join(', ')}; banned account: ${patched.bannedUser}`);
 
-  // 4. real run
-  nextDev = await startNext(port, env);
+  // 4. real run with the same process handling Next routes and the television Socket.IO hub.
+  nextDev = await startNext(port, env, true);
   await waitForOk(`${base}api/server-config`, 180000, 'server start');
 
   const call = client(base);
   await runChecks({ call, base });
-  if (!skipRust) await runRustContract(base);
+  if (process.env.MOONTV_GUEST_CONTRACT === '1') {
+    const read = (query, token) => call('GET', 'api/guest-catalog?' + query, {token});
+    const [sources, categories, videos, search, detail, hidden] = await Promise.all([
+      read('op=sources'), read('op=categories&source=fixture-a'),
+      read('op=videos&source=fixture-a&categoryId=1'), read('op=search&q='+encodeURIComponent('回声档案')),
+      read('op=detail&source=fixture-a&id=1001'), read('op=detail&source=fixture-c&id=2001'),
+    ]);
+    const safe = row => row && !('episodes' in row) && !('url' in row) && !('api' in row);
+    record('GUEST-01','Public allowlist and metadata only',
+      sources.status===200 && sources.json?.sources?.length===1 && safe(sources.json.sources[0]) &&
+      categories.json?.categories?.length>0 && videos.json?.results?.length>0 && videos.json.results.every(safe) &&
+      search.json?.results?.length>0 && search.json.results.every(safe) && safe(detail.json) &&
+      detail.json.episodes_titles?.length===2 && hidden.status===404, 'guest sources, categories, pages, search and detail');
+    const routes = ['source-detail?source=fixture-a&id=1001','proxy-m3u8','cms-proxy','proxy/vod/m3u8','proxy/vod/segment','proxy/vod/key','video-proxy'];
+    const denied = await Promise.all(routes.map(route=>call('GET','api/'+route)));
+    record('GUEST-02','Anonymous media paths require authentication',denied.every(r=>r.status===401),denied.map(r=>r.status).join(','));
+    const account = await call('POST','api/login',{json:{username:'fixture-tg-reader',password:SECOND_PASS}});
+    const accountToken = account.json?.token;
+    const protectedDetail = await call('GET', 'api/source-detail?source=fixture-a&id=1001', {token: accountToken});
+    const staleToken = accountToken ? encodeToken({...decodeToken(accountToken),refreshExpires: Date.now()-1000}) : '';
+    const expired = await call('GET', 'api/source-detail?source=fixture-a&id=1001', {token: staleToken});
+    record('GUEST-03','Ordinary account can resolve playback; expired account cannot',
+      account.json?.auth?.role==='user' && protectedDetail.status===200 &&
+      protectedDetail.json?.episodes?.length===2 && expired.status===401,
+      `reader=${protectedDetail.status} expired=${expired.status}`);
 
+  }
+  if (!skipRust) {
+    await runRustContract(base);
+    await checkModelProtocols(base);
+    if (process.env.MOONTV_VISUAL_CONTRACT === '1') {
+      if (process.env.MOONTV_LAYOUT_REVIEW === '1') {
+        const login = await call('POST', 'api/login', { json: { username: USERNAME, password: PASSWORD } });
+        if (!login.json?.token) throw Error('layout fixture login failed');
+        const token = login.json.token;
+        for (const [id, title, cover, playTime] of [
+          ['1001', '回声档案', new URL('/media/appearance/echo-poster.jpg', fixture.base).href, 37],
+          ['1002', '暮色电台特别篇：在深夜最后一班列车到站以前听完的城市故事', '', 83],
+        ]) {
+          const key = 'fixture-a+' + id;
+          const payload = { key, record: { title, cover, year: '2026', source_name: '夹具 A', index: 1,
+            total_episodes: id === '1001' ? 2 : 1, play_time: playTime, total_time: 120,
+            search_title: title, save_time: Date.now(), origin: 'vod' } };
+          const saved = await call('POST', 'api/playrecords', { token, json: payload });
+          const records = await call('GET', 'api/playrecords', { token });
+          if (saved.status !== 200 || records.json?.[key]?.play_time !== playTime) throw Error('layout fixture record mismatch');
+        }
+      }
+      const capture=spawn('powershell.exe',['-NoProfile','-ExecutionPolicy','Bypass','-File',path.join(appRoot,'tests','visual','run-hidden.ps1')],{
+        cwd:appRoot,env:{...process.env,MOONTV_VISUAL_INSTANCE:base,MOONTV_VISUAL_CATALOG:fixture.base,MOONTV_VISUAL_USER:USERNAME,MOONTV_VISUAL_PASS:PASSWORD},
+        windowsHide:true,stdio:['ignore','pipe','pipe']});
+      pipeTo(path.join(logDir,'native-frame-check.log'),capture);
+      const code=await new Promise((resolve,reject)=>{capture.on('error',reject);capture.on('exit',resolve);});
+      record('V01','隔离 Windows 桌面：实际实例宽浅与窄深页面、频道、追剧与详情绘制',code===0,`native render exit=${code}`);
+    }
+    await killTree(nextDev.pid);
+    nextDev = null;
+    for (const password of [PASSWORD, '']) {
+      const legacyPort = await freePort();
+      const legacyBase = `http://127.0.0.1:${legacyPort}/`;
+      nextDev = await startNext(legacyPort, { ...env, NEXT_PUBLIC_STORAGE_TYPE:'localstorage', PASSWORD:password }, true);
+      try {
+        await waitForOk(legacyBase+'api/server-config',180000,'fixed-password instance');
+        const child=spawn(process.env.CARGO_BIN || 'cargo',['test','--test','legacy_contract'],{
+          cwd:appRoot,env:{...process.env, MOONTV_LEGACY_BASE:legacyBase, MOONTV_LEGACY_PASSWORD:password,
+            MOONTV_DATA_DIR:path.join(runDir,'legacy-data')},stdio:['ignore','pipe','pipe']
+        });
+        pipeTo(path.join(logDir,password?'fixed-password.log':'no-password.log'),child);
+        const code=await new Promise((resolve,reject)=>{child.on('error',reject);child.on('exit',resolve);});
+        record(password?'L01':'L02',password?'固定密码实例：空用户名登录、拒绝错误密码、关闭账号同步':'未设密码实例：明确提示配置且不建立账号会话',code===0,`cargo test legacy_contract exit=${code}`);
+      } finally {
+        await killTree(nextDev.pid);
+        nextDev=null;
+      }
+    }
+  }
+
+  if (!skipRust) await rehearseMigration(env);
   return { base, port };
 }
 
@@ -444,6 +553,76 @@ async function runChecks({ call, base }) {
     `HTTP ${login.status} role=${auth?.role} tokenId=${auth?.tokenId ? `${auth.tokenId.slice(0, 6)}…` : 'missing'}`,
     { status: login.status, role: auth?.role, hasRefresh: Boolean(auth?.refreshToken) }
   );
+
+  const Database = require(path.join(repoRoot,'node_modules','better-sqlite3'));
+  const snapshot = new Database(dbPath, {readonly:true});
+  try {
+    const user = snapshot.prepare('SELECT * FROM users WHERE username=?').get('legacy-oidc-reader');
+    const stored = JSON.parse(snapshot.prepare('SELECT config FROM admin_config WHERE id=1').get().config);
+    record('M01','从旧版非空配置迁移普通 OIDC 账号、组别与片源，清理已迁输入',
+      user?.role==='user' && user.oidc_sub==='fixture-legacy-sub' && JSON.parse(user.tags)[0]==='legacy-group' &&
+      JSON.parse(user.enabled_apis)[0]==='fixture-a' && !stored.UserConfig.Users.some(u=>u.username==='legacy-oidc-reader'), 'SQLite persisted rows');
+    const reader = await call('POST','api/login',{json:{username:'fixture-tg-reader',password:SECOND_PASS}});
+    const self = reader.json?.token;
+    const bindPath='api/telegram/bind';
+    const anon = await call('PUT',bindPath,{json:{notificationsEnabled:false}});
+    const spoof = await call('PUT',bindPath,{token:self,json:{username:USERNAME,notificationsEnabled:false}});
+    const write = await call('PUT',bindPath,{token:self,json:{notificationsEnabled:false}});
+    const read = await call('GET',bindPath,{token:self});
+    const persisted = snapshot.prepare('SELECT notifications_enabled AS onoff FROM telegram_bindings WHERE username=?').get('fixture-tg-reader');
+    const unlink = await call('DELETE',bindPath+'?username='+encodeURIComponent(USERNAME),{token:self});
+    const after = await call('GET',bindPath,{token:self});
+    const missing = await call('PUT',bindPath,{token:self,json:{notificationsEnabled:true}});
+    const repeat = await call('DELETE',bindPath,{token:self});
+    const other = await call('GET',bindPath,{token});
+    const secondDevice = await call('POST','api/login',{json:{username:'fixture-tg-reader',password:SECOND_PASS}});
+    const devicePath='api/auth/devices';
+    const id=reader.json.auth.tokenId;
+    const aliasBody={tokenId:id,alias:'隔离设备'};
+    const rename=await call('PUT',devicePath,{token:self,json:aliasBody});
+    const visible=await call('GET',devicePath,{token:secondDevice.json.token});
+    const foreign=await call('PUT',devicePath,{token,json:aliasBody});
+    record('DEV01','本人设备改名跨会话读回，其他账号不能写入',rename.status===200 &&
+      visible.json?.devices?.some(d=>d.tokenId===id && d.alias===aliasBody.alias) && foreign.status===404,
+      [rename,visible,foreign].map(x=>x.status).join('/'));
+    for (const list of ['favorites','playrecords']) {
+      const key='fixture-a+two-devices';
+      const path='api/'+list;
+      const stamp=Date.now();
+      const field=list==='favorites'?'favorite':'record';
+      const row={title:'双端进度',source_name:'夹具',total_episodes:2,index:1,play_time:2,total_time:60,save_time:stamp};
+      const first=await call('POST',path,{token:self,json:{key,[field]:row}});
+      const later=await call('POST',path,{token:secondDevice.json.token,json:{key,[field]:{...row,save_time:stamp+1}}});
+      const conditional=version=>({keys:[key],expected:{[key]:version}});
+      const stale=await call('DELETE',path,{token:self,json:conditional(stamp)});
+      const kept=await call('GET',path,{token:self});
+      const fresh=await call('DELETE',path,{token:self,json:conditional(stamp+1)});
+      const gone=await call('GET',path,{token:secondDevice.json.token});
+      record('SYNC-'+list,'两次独立登录：晚到批删保留另一设备更新 '+list,
+        first.status===200 && later.status===200 && stale.json?.retained?.includes(key) && kept.json?.[key]?.save_time===stamp+1 &&
+        fresh.json?.retained?.length===0 && !gone.json?.[key], [first,later,stale,kept,fresh,gone].map(x=>x.status).join('/'));
+      const empty = await call('DELETE','api/'+list,{token:self,json:{keys:[]}});
+      record('EMPTY-'+list,'显式空选择不清库 '+list,empty.status===400,'HTTP '+empty.status);
+    }
+    record('TG01','本人通知设置回读、解绑幂等、未绑定写入及跨账号隔离',
+      anon.status===401 && spoof.status===400 && write.status===200 && read.json?.canManage && read.json.binding.notificationsEnabled===false &&
+      persisted?.onoff===0 && unlink.status===200 && after.json?.binding===null && missing.status===404 && repeat.status===200 && other.json?.binding?.notificationsEnabled===true,
+      [anon,spoof,write,read,unlink,after,missing,repeat,other].map(x=>x.status).join('/'));
+    for (const key of ['acgrip','mikan','dmhy','nyaa']) {
+      const url='api/acg/'+key;
+      const body={keyword:'本机原创样片',page:1};
+      const res=await call('POST',url,{token,json:body});
+      const end=await call('POST',url,{token,json:{...body,page:2}});
+      const denied=await call('POST',url,{json:body});
+      const groupDenied=await call('POST',url,{token:self,json:body});
+      const broken=await call('POST',url,{token,json:{keyword:'故障回归',page:1}});
+      const invalid=await call('POST',url,{token,json:{...body,page:-1}});
+      record('RSS-'+key,'真实实例 RSS 解析 '+key, denied.status===401 && res.status===200 &&
+        res.json?.items?.[0]?.title===body.keyword && res.json.items[0].torrentUrl.includes('sample.torrent') &&
+        end.json?.items?.length===0 && groupDenied.status===403 && broken.status===502 && invalid.status===400,
+        [denied,res,end,groupDenied,broken,invalid].map(x=>x.status).join('/'));
+    }
+  } finally { snapshot.close(); }
 
   const ageOk = refreshAgeDays > 59.9 && refreshAgeDays <= 60.01;
   record(
@@ -1278,6 +1457,19 @@ async function runChecks({ call, base }) {
     { stored }
   );
 
+  const tvRequest = { token, headers: { 'user-agent': 'OrionTV/fixture (Windows contract probe)' } };
+  const [tvDetail,tvHistory,tvFavorite] = await Promise.all([
+    call('GET','api/source-detail?source=fixture-a&id=1001',tvRequest),
+    call('GET','api/playrecords',tvRequest),
+    call('GET','api/favorites?key=fixture-a%2B1001',tvRequest),
+  ]);
+  const tvEpisodes = tvDetail.json?.episodes;
+  const tvProgress = tvHistory.json?.['fixture-a+1001'];
+  record('C23-TV','兼容电视客户端请求头：剧集、账号续播位置与收藏互读',
+    tvDetail.status===200 && Array.isArray(tvEpisodes) && tvEpisodes.length>0 && tvEpisodes.every(url=>String(url).includes('/api/proxy-m3u8?url=')) &&
+    tvHistory.status===200 && tvProgress?.index===2 && tvProgress?.play_time===37.25 &&
+    tvFavorite.status===200 && tvFavorite.json?.title==='回声档案',
+    '同一临时账号，模拟 OrionTV 请求头，未使用外部设备。');
   // The record table keeps a fixed column set; `origin` is not one of them.
   // Live TV records are still distinguishable by their `live_` source prefix,
   // which is what the client filters on.
@@ -1469,13 +1661,87 @@ async function runChecks({ call, base }) {
 
 // -------------------------------------------------------------- rust client
 
+async function checkModelProtocols(base) {
+  const call=client(base);
+  const login=await call('POST','api/login',{json:{username:USERNAME,password:PASSWORD}});
+  const token=login.json.token;
+  const initial=(await call('GET','api/admin/config',{token})).json.Config.AIConfig;
+  try {
+    for (const protocol of ['openai-responses','claude']) {
+      for (const compress of [false,true]) {
+        const config={...initial,Enabled:true,EnableNewMode:true,NewProtocol:protocol,EnableStreaming:false,
+          ClaudeBaseURL:fixture.base+'/model/v1',ClaudeApiKey:'fixture-only',ClaudeModel:'fixture',
+          OpenAIBaseURL:fixture.base+'/model/v1',OpenAIApiKey:'fixture-only',OpenAIModel:'fixture',
+          MaxContext:compress?64:131072,CompressThreshold:90};
+        const saved=await call('POST','api/admin/ai',{token,json:config});
+        const reply=await call('POST','api/ai/chat',{token,json:{message:'隔离协议检查',history:[]},timeout:30000});
+        record('AI-'+protocol+(compress?'-summary':''),'真实实例模型适配与工具回合 '+protocol+(compress?' 压缩':''),
+          saved.status===200 && reply.json?.content==='问片协议已完成' && (!compress || reply.json.compressedSummary==='隔离摘要'),
+          'save='+saved.status+' chat='+reply.status+' summary='+Boolean(reply.json?.compressedSummary));
+      }
+      // Exercise the non-streaming failure boundary with a model that keeps calling a tool.
+      const looping=await call('POST','api/ai/chat',{token,json:{message:'重复回归',history:[]},timeout:30000});
+      record('AI-limit-'+protocol,'模型循环调用能结束 '+protocol,looping.status>=400 &&
+        looping.text.includes('工具调用回合上限'),'HTTP '+looping.status);
+    }
+  } finally { await call('POST','api/admin/ai',{token,json:initial}); }
+}
+
+async function rehearseMigration(env) {
+  const folder = path.join(runDir, 'manual-migration-data');
+  mkdirSync(folder);
+  const isolatedDb = path.join(folder, 'moontv.db');
+  const port = await freePort();
+  const base = `http://127.0.0.1:${port}/`;
+  const migrationEnv = { ...env, SQLITE_DB_PATH: isolatedDb, OFFLINE_DOWNLOAD_DIR: path.join(folder,'downloads') };
+  await initDatabase(migrationEnv);
+  const server = await startNext(port, migrationEnv, true);
+  const Database = require(path.join(repoRoot,'node_modules','better-sqlite3'));
+  const db = new Database(isolatedDb, {fileMustExist:true});
+  try {
+    await waitForOk(base+'api/server-config',180000,'isolated manual migration fixture');
+    const auth = await client(base)('POST','api/login',{json:{username:USERNAME,password:PASSWORD}});
+    const token = auth.json?.token;
+    if (auth.status !== 200 || !token) throw Error('Manual migration fixture login failed');
+    db.prepare("INSERT INTO users (username,password_hash,role,created_at) VALUES ('fixture-tg-reader','fixture-disabled-login','user',?)").run(Date.now());
+    const config = JSON.parse(db.prepare('SELECT config FROM admin_config WHERE id=1').get().config);
+    config.UserConfig.Users = [
+      {username:'legacy-second-reader',role:'user',oidcSub:'fixture-second-sub',tags:['legacy-group'],enabledApis:['fixture-a']},
+      {username:'fixture-tg-reader',role:'user',banned:false}
+    ];
+    db.prepare('UPDATE admin_config SET config=? WHERE id=1').run(JSON.stringify(config));
+    db.prepare("INSERT INTO favorites (username,key,source_name,total_episodes,title,save_time) VALUES ('fixture-tg-reader','fixture-a+old','夹具',2,'旧收藏',?)").run(Date.now());
+    db.prepare("INSERT INTO play_records (username,key,title,source_name,episode_index,total_episodes,play_time,total_time,save_time) VALUES ('fixture-tg-reader','fixture-a+old','旧收藏','夹具',1,2,37,120,?)").run(Date.now());
+    const child=spawn(process.env.CARGO_BIN || 'cargo',['test','--test','live_contract','manual_legacy_migration','--','--exact'],{
+      cwd:appRoot,env:{...process.env,MOONTV_MIGRATION_BASE:base,MOONTV_MIGRATION_TOKEN:token,
+        MOONTV_DATA_DIR:path.join(runDir,'migration-client')},stdio:['ignore','pipe','pipe']});
+    pipeTo(path.join(logDir,'migration-client.log'),child);
+    const code=await new Promise((resolve,reject)=>{child.on('error',reject);child.on('exit',resolve);});
+    const migrated=db.prepare('SELECT role,oidc_sub,tags,enabled_apis FROM users WHERE username=?').get('legacy-second-reader');
+    const progress=db.prepare('SELECT play_time FROM play_records WHERE username=? AND key=?').get('fixture-tg-reader','fixture-a+old');
+    const favorite=db.prepare('SELECT title FROM favorites WHERE username=? AND key=?').get('fixture-tg-reader','fixture-a+old');
+    const current=JSON.parse(db.prepare('SELECT config FROM admin_config WHERE id=1').get().config);
+    record('M02','原生预览、加密备份及手动迁移，保留已有普通账号收藏和 37 秒进度',
+      code===0 && migrated?.role==='user' && migrated.oidc_sub==='fixture-second-sub' && JSON.parse(migrated.tags).includes('legacy-group') &&
+      JSON.parse(migrated.enabled_apis).includes('fixture-a') && progress?.play_time===37 &&
+      favorite?.title==='旧收藏' && !current.UserConfig.Users.length,'native client exit='+code);
+  } finally {
+    db.close();
+    await killTree(server.pid);
+  }
+}
+
 async function runRustContract(base) {
   const cargo = process.env.CARGO_BIN || 'cargo';
-  const child = spawn(cargo, ['test', '--test', 'live_contract', '--', '--nocapture', '--test-threads=1'], {
+  const child = spawn(cargo, ['test', '--test', 'live_contract', '--test', 'native_ui', '--', '--nocapture', '--test-threads=1'], {
     cwd: appRoot,
     env: {
       ...process.env,
+      MOONTV_DATA_DIR:path.join(runDir,"native-data"),
+      MOONTV_MEDIA_DIR:path.join(appRoot,"media"),
       MOONTV_CONTRACT_BASE: base,
+      ...(process.env.MOONTV_GUEST_CONTRACT === '1' ? {MOONTV_DEFAULT_INSTANCE:base,MOONTV_DESKTOP_GUEST_BASE:base} : {}),
+      MOONTV_DISPOSABLE_CONFIG: 'temporary-sqlite',
       MOONTV_CONTRACT_USER: USERNAME,
       MOONTV_CONTRACT_PASS: PASSWORD,
       MOONTV_CONTRACT_FIXTURE_MEDIA: fixture.base,
@@ -1494,7 +1760,7 @@ async function runRustContract(base) {
   console.log(out.trimEnd());
   record(
     'R01',
-    '真实客户端代码走完登录/搜索/SSE 增量/建议/历史/单源/短剧/详情/收藏/记录/日历/刷新/退出',
+    '原生客户端：账号与扫码、搜索/单源/短剧、资料、弹幕、XMLTV、实例下载/中继、AI 工具流与管理字段回读',
     code === 0,
     `cargo test --test live_contract exit=${code}`,
     { log: path.join(logDir, 'cargo-live-contract.log') }

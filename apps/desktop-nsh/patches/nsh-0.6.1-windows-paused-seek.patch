@@ -1,0 +1,60 @@
+diff --git a/crates/nsh-platform-windows/src/native.rs b/crates/nsh-platform-windows/src/native.rs
+index 64713263..527fc73c 100644
+--- a/crates/nsh-platform-windows/src/native.rs
++++ b/crates/nsh-platform-windows/src/native.rs
+@@ -569,7 +569,7 @@ pub(crate) fn command(surface: &Rc<Surface>, view: &NshView, command: &Command)
+         .map(Host::item_ref);
+     match (host, command) {
+         #[cfg(feature = "media")]
+-        (Some(HostRef::Video(video)), Command::Seek(seconds)) => video.seek(*seconds),
++        (Some(HostRef::Video(video)), Command::Seek(seconds)) => video.seek(surface, *seconds),
+         #[cfg(feature = "webview")]
+         (Some(HostRef::Web(web)), _) => web.command(command),
+         (Some(HostRef::Component(item)), Command::Native { name, args }) => {
+diff --git a/crates/nsh-platform-windows/src/native/video.rs b/crates/nsh-platform-windows/src/native/video.rs
+index eca1433e..2421c369 100644
+--- a/crates/nsh-platform-windows/src/native/video.rs
++++ b/crates/nsh-platform-windows/src/native/video.rs
+@@ -213,6 +213,8 @@ impl VideoItem {
+         base: Option<&AssetBase>,
+     ) {
+         self.close();
++        // Retain the old frame for removal animations, not a different source.
++        *self.frame.borrow_mut() = None;
+         let Some(source) = source else { return };
+         let url = match locate(source, base) {
+             Some(location) => location.url(),
+@@ -272,11 +274,17 @@ impl VideoItem {
+         self.progress_at.set(f64::NEG_INFINITY);
+     }
+ 
+-    pub(crate) fn seek(self: &Rc<Self>, seconds: f64) {
++    pub(crate) fn seek(self: &Rc<Self>, surface: &Rc<Surface>, seconds: f64) {
+         let engine = self.engine.borrow().clone();
+         if let Some(engine) = engine {
+             // SAFETY: a call on a live engine.
+-            let _ = unsafe { engine.SetCurrentTime(seconds.max(0.0)) };
++            let result = unsafe { engine.SetCurrentTime(seconds.max(0.0)) };
++            if result.is_ok() && !self.status.playing.get() {
++                // Frame-server seeking needs a consumer even while paused.
++                // Waiting for SEEKED before ticking can leave the seek pending.
++                self.want_frame.set(Some(surface.clock() + FRAME_WAIT));
++                self.pump(surface);
++            }
+         }
+     }
+ 
+@@ -407,7 +415,12 @@ impl VideoItem {
+             (Interface::vtable(&engine).OnVideoStreamTick)(engine.as_raw(), &mut pts) == S_OK
+         };
+         if fresh && self.transfer(&engine) {
+-            self.want_frame.set(None);
++            // A frame from an earlier seek can arrive while a newer
++            // request is pending. Keep the consumer alive until it completes.
++            // SAFETY: a call on the live engine.
++            if !unsafe { engine.IsSeeking().as_bool() } {
++                self.want_frame.set(None);
++            }
+             surface.invalidate();
+         }
+         // SAFETY: calls on a live engine.

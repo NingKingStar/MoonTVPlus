@@ -1,6 +1,6 @@
-﻿[package]
+[package]
 name = "moontv-native"
-version = "0.9.2"
+version = "1.0.0"
 edition = "2024"
 publish = false
 default-run = "moontv-native"
@@ -20,6 +20,13 @@ nsh-core = { git = "https://github.com/longbridge/nsh", rev = "2f51d8611677c8a6b
 # work; the platform's default features are off on purpose (no JS, no WebView).
 nsh-platform-windows = { git = "https://github.com/longbridge/nsh", rev = "2f51d8611677c8a6bbad937b39756e8d0cc45350", default-features = false, features = ["media", "net"] }
 log = "0.4"
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+quick-xml = { version = "=0.42.0", features = ["serialize"] }
+flate2 = "1"
+image = { version = "=0.25.10", default-features = false, features = ["bmp","png"] }
+encoding_rs = "0.8"
+regex = "1.13"
+ring = "0.17"
 env_logger = "0.11"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -28,7 +35,15 @@ url = "2.5.9"
 percent-encoding = "2"
 sha2 = "0.10"
 ureq = { version = "=2.12.1", default-features = false, features = ["tls"] }
-windows = { version = "=0.62.2", features = ["Win32_Media_Audio", "Win32_Media_Audio_Endpoints", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_Security_Cryptography", "Win32_Foundation"] }
+windows = { version = "=0.62.2", features = ["Foundation","Networking_Sockets","Storage_Streams","Win32_Storage_FileSystem","Win32_System_LibraryLoader","Win32_System_Threading","Win32_UI_WindowsAndMessaging","Win32_Globalization", "Win32_Media_MediaFoundation", "Win32_System_Variant", "Win32_Media_Audio", "Win32_Media_Audio_Endpoints", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_Security_Cryptography", "Win32_Foundation"] }
+windows-capture = "=2.0.1"
+openh264 = "=0.9.10"
+webrtc = "=0.14.0"
+cpal = { version = "=0.15.3", default-features = false }
+
+[dev-dependencies]
+nsh-testing = { git = "https://github.com/longbridge/nsh", rev = "2f51d8611677c8a6bbad937b39756e8d0cc45350", default-features = false }
+nsh-engine = { git = "https://github.com/longbridge/nsh", rev = "2f51d8611677c8a6bbad937b39756e8d0cc45350", default-features = false }
 
 [profile.dev]
 debug = 0
@@ -37,3 +52,6 @@ debug = 0
 debug = 0
 
 # Decode opaque server token metadata only for expiry scheduling, never to trust roles.
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(moontv_trial_media)'] }

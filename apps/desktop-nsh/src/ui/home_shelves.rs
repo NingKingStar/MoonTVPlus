@@ -1,0 +1,279 @@
+use super::*;
+
+#[derive(Default)]
+struct ShelfCache {
+    generation: u64,
+    channels: crate::catalog_channels::Channels,
+    shelves: std::collections::BTreeMap<&'static str, (std::time::Instant, Vec<Item>)>,
+}
+thread_local! {static SHELVES:std::cell::RefCell<ShelfCache>=Default::default();}
+pub(super) fn cache_usage() -> (usize, usize) {
+    SHELVES.with_borrow(|c| {
+        let data = c.shelves.values().flat_map(|(_, items)| items.iter());
+        data.fold((0, 0), |(n, bytes), i| {
+            (n + 1, bytes + serde_json::to_vec(i).map_or(0, |s| s.len()))
+        })
+    })
+}
+pub(super) fn clear_cache() {
+    SHELVES.with_borrow_mut(|c| c.shelves.clear());
+}
+pub fn preferences() -> AnyElement {
+    panel(
+        "首页内容",
+        "选择账号首页显示的栏目和先后顺序。",
+        dynamic(|| {
+            let settings = state::settings().get();
+            let order = crate::model::ordered_home_sections(&settings);
+            view()
+                .gap(px(8.0))
+                .children(order.iter().enumerate().map(|(i, &(id, label))| {
+                    let hidden = settings.hidden_home.iter().any(|s| s == id);
+                    let move_up = move || {
+                        state::update_settings(|s| {
+                            let mut order = crate::model::ordered_home_sections(s);
+                            if i > 0 {
+                                order.swap(i, i - 1);
+                            }
+                            s.home_order = order.into_iter().map(|(id, _)| id.into()).collect();
+                        })
+                    };
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(view().flex_1().child(text(label).text_color(text_color())))
+                        .child(button_enabled("上移", Btn::Ghost, move || i == 0, move_up))
+                        .child(switch(!hidden, move |on| {
+                            state::update_settings(|s| {
+                                s.hidden_home.retain(|v| v != id);
+                                if !on {
+                                    s.hidden_home.push(id.into());
+                                }
+                            })
+                        }))
+                        .into_element()
+                }))
+                .into_element()
+        }),
+    )
+}
+
+pub fn connected_page() -> AnyElement {
+    let settings = state::settings().get_untracked();
+    let mut sections = vec![];
+    if state::session().get_untracked().chat.home {
+        sections.push(button("AI 问片", Btn::Secondary, || {
+            state::go(Route::Chat(None))
+        }));
+    }
+    let show_catalog = crate::model::ordered_home_sections(&settings)
+        .into_iter()
+        .any(|(id, _)| {
+            !matches!(id, "continue" | "favorites")
+                && !settings.hidden_home.iter().any(|hidden| hidden == id)
+        });
+    let mut posted_catalog = false;
+    for (id, label) in crate::model::ordered_home_sections(&settings) {
+        if settings.hidden_home.iter().any(|v| v == id) {
+            continue;
+        }
+        if !posted_catalog && !matches!(id, "continue" | "favorites") {
+            sections.push(catalog_pages::poster_library());
+            posted_catalog = true;
+        }
+        sections.push(match id {
+            "continue" => dynamic(|| {
+                let lib = state::library().get().for_source_scope(false);
+                let entries = lib.continue_watching();
+                if entries.is_empty() {
+                    view().into_element()
+                } else {
+                    continue_section(entries, true)
+                }
+            }),
+            "favorites" => dynamic(|| {
+                let lib = state::library().get().for_source_scope(false);
+                if lib.favorites.is_empty() {
+                    return view().into_element();
+                }
+                view()
+                    .gap(px(8.0))
+                    .child(section_header(
+                        "我的收藏",
+                        None,
+                        Some(button("查看全部", Btn::Ghost, || {
+                            state::go(Route::Favorites)
+                        })),
+                    ))
+                    .child(works_grid(
+                        lib.favorites
+                            .iter()
+                            .take(6)
+                            .map(work_from_favorite)
+                            .collect(),
+                        195.0,
+                        6,
+                        false,
+                    ))
+                    .into_element()
+            }),
+            _ => shelf(id, label),
+        });
+    }
+    if sections.is_empty() {
+        sections.push(button(
+            "前往设置选择首页栏目",
+            Btn::Secondary,
+            || state::go(Route::Settings),
+        ));
+    }
+    page_scroll(
+        view()
+            .gap(px(22.0))
+            .child(crate::ui::site_art::banner("home"))
+            .children(show_catalog.then(catalog_pages::home_focus))
+            .children(sections),
+    )
+}
+
+fn shelf(id: &'static str, label: &'static str) -> AnyElement {
+    let lifecycle = Owner::current();
+    let s = state::session().get_untracked();
+    let channels = state::settings().get_untracked().channels;
+    let cached = SHELVES.with_borrow_mut(|c| {
+        if c.generation != s.generation || c.channels != channels {
+            *c = ShelfCache {
+                generation: s.generation,
+                channels,
+                ..Default::default()
+            };
+        }
+        c.shelves
+            .get(id)
+            .filter(|(time, _)| time.elapsed() < std::time::Duration::from_secs(600))
+            .map(|(_, v)| v.clone())
+    });
+    let should_load = cached.is_none();
+    let rows = signal(cached.unwrap_or_default());
+    let shorts = signal(Vec::<source_browse::Item>::new());
+    let error = signal(String::new());
+    let busy = signal(false);
+
+    let load = move || {
+        if busy.get_untracked() {
+            return;
+        }
+        let owner = state::session().get_untracked();
+        let query = discover::Query::Categories {
+            kind: if id == "movie" { "movie" } else { "tv" },
+            category: if id == "movie" { "热门" } else { id }.into(),
+            type_: if id == "movie" { "全部" } else { id }.into(),
+            start: 0,
+            limit: 6,
+        };
+        busy.set(true);
+        error.set(String::new());
+        lifecycle.run(|| {
+            spawn(async move {
+                let channels = state::settings().get_untracked().channels;
+                let result = match id {
+                    "short" => crate::api::duanju_recommends(&owner.base, &owner.token)
+                        .await
+                        .map(|mut v| {
+                            v.truncate(6);
+                            if state::session().get_untracked().generation == owner.generation {
+                                shorts.set(v);
+                            }
+                            Vec::new()
+                        }),
+                    "upcoming" => super::editorial::upcoming(&owner.base, &owner.token).await,
+                    "anime" => {
+                        crate::catalog_channels::calendar(&owner.base, &owner.token, &channels)
+                            .await
+                            .map(|days| {
+                                days.into_iter()
+                                    .find(|d| d.en.eq_ignore_ascii_case(discover::today()))
+                                    .map(|d| d.items)
+                                    .unwrap_or_default()
+                            })
+                    }
+                    _ => {
+                        crate::catalog_channels::movies(
+                            &owner.base,
+                            &owner.token,
+                            &query,
+                            &channels,
+                        )
+                        .await
+                    }
+                };
+                if state::session().get_untracked().generation != owner.generation {
+                    return;
+                }
+                busy.set(false);
+                match result {
+                    Ok(mut items) => {
+                        items.truncate(6);
+
+                        if id != "short" {
+                            SHELVES.with_borrow_mut(|c| {
+                                if c.generation == owner.generation && c.channels == channels {
+                                    c.shelves
+                                        .insert(id, (std::time::Instant::now(), items.clone()));
+                                }
+                            });
+                        }
+                        rows.set(items);
+                    }
+                    Err(e) if e.is_auth() => state::session_expired(),
+                    Err(e) => error.set(e.message()),
+                }
+            })
+        });
+    };
+    if should_load {
+        load();
+    }
+    let columns = columns(182.0, 6);
+    view()
+        .gap(px(10.0))
+        .child(section_header(
+            label,
+            None,
+            Some(button_enabled("刷新", Btn::Ghost, move || busy.get(), load)),
+        ))
+        .child(dynamic(move || {
+            if id == "short" && !shorts.get().is_empty() {
+                return view()
+                    .grid()
+                    .grid_cols(columns.get())
+                    .gap(px(12.0))
+                    .children(shorts.get().into_iter().map(|item| browse_card(item, true)))
+                    .into_element();
+            }
+            let items = rows.get();
+            if items.is_empty() {
+                let message = if busy.get() {
+                    "正在读取推荐…".into()
+                } else if !error.get().is_empty() {
+                    error.get()
+                } else {
+                    "此栏目暂无作品".into()
+                };
+                return text(message).text_color(muted()).into_element();
+            }
+            view()
+                .gap(px(10.0))
+                .children((!error.get().is_empty()).then(|| text(error.get()).text_color(danger())))
+                .child(
+                    view()
+                        .grid()
+                        .grid_cols(columns.get())
+                        .gap(px(12.0))
+                        .children(items.iter().map(discover_card)),
+                )
+                .into_element()
+        }))
+        .into_element()
+}

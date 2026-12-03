@@ -32,6 +32,10 @@ fn live_contract() {
         return;
     };
     let user = require("MOONTV_CONTRACT_USER");
+    assert_eq!(
+        url::Url::parse(&base).unwrap().host_str(),
+        Some("127.0.0.1")
+    );
     let pass = require("MOONTV_CONTRACT_PASS");
 
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -62,6 +66,303 @@ fn live_contract() {
         assert!(api_transport::sync_supported(), "d1 storage supports sync");
 
         let token = login.token.clone();
+        use moontv_native::tv;
+        assert!(tv::devices(&base,&token).await.expect("TV discovery").is_empty());
+        assert!(tv::command(&base,&token,"nonexistent-fixture-tv",false,serde_json::json!({"key":"ok"})).await.is_err());
+        {
+            let mut receiver=tv::TelevisionReceiver::register(&base,&token).await.expect("genuine login registers receiver");
+            let devices=tv::devices(&base,&token).await.unwrap();
+            assert!(devices.iter().any(|d|d.device_id==receiver.id()));
+            for (event,cmd) in [
+                ("key",serde_json::json!({"key":"down"})),("key",serde_json::json!({"key":"digit","digit":"3"})),
+                ("text",serde_json::json!({"mode":"replace","text":"片名"})),("text",serde_json::json!({"mode":"append","text":"二"})),
+                ("text",serde_json::json!({"mode":"backspace"})),("text",serde_json::json!({"mode":"clear"}))] {
+                tv::command(&base,&token,receiver.id(),event=="text",cmd.clone()).await.expect("relay command");
+                let (name,value)=tokio::time::timeout(std::time::Duration::from_secs(5),receiver.events.recv()).await.unwrap().unwrap();
+                assert_eq!(name,format!("tv-remote:{event}")); assert_eq!(value,cmd);
+            }
+        }
+        let old = tv::personal_subscription(&base,&token,false,true,false).await.expect("personal TVBox");
+        assert!(old.contains("adFilter=true"));
+        let new = tv::personal_subscription(&base,&token,true,false,true).await.expect("reset personal TVBox");
+        assert!(new.contains("yellowFilter=true"));
+        let invalidated = ureq::get(&old).call();
+        assert!(matches!(invalidated,Err(ureq::Error::Status(401,_))), "old subscription must stop working");
+        assert!(ureq::get(&new).call().is_ok(),"new subscription must work");
+
+        use moontv_native::account::{create_challenge,poll_challenge,cancel_challenge,LoginStatus};
+        let qr = create_challenge(&base,false).await.expect("create test QR");
+        assert!(matches!(poll_challenge(&base,&qr).await.unwrap(),LoginStatus::Waiting(false)));
+        let image_url=moontv_native::model::api_url(&base,&format!("api/auth/qr/image?data={}",moontv_native::model::encode_query(&qr.link)));
+        assert!(ureq::get(&image_url).call().unwrap().into_string().unwrap().contains("<svg"));
+        let confirm=moontv_native::model::api_url(&base,"api/auth/qr/confirm");
+        ureq::post(&confirm).set("Cookie",&format!("auth={token}")).set("Content-Type","application/json").send_string(&serde_json::json!({"token":qr.token}).to_string()).expect("confirm from isolated signed-in device");
+        let LoginStatus::Confirmed(approved)=poll_challenge(&base,&qr).await.expect("read one-time cookie") else {panic!("QR confirmation missing")};
+        assert_eq!(approved.username,user);
+        assert!(api_transport::token_metadata(&approved.token).is_some());
+        assert!(matches!(poll_challenge(&base,&qr).await.unwrap(),LoginStatus::Ended));
+        let cancelled=create_challenge(&base,false).await.unwrap();
+        cancel_challenge(&base,&cancelled).await.unwrap();
+        assert!(matches!(poll_challenge(&base,&cancelled).await.unwrap(),LoginStatus::Ended));
+        assert!(login.chat.home && login.chat.details && login.chat.player);
+        use moontv_native::ai_chat::{self,Event,Message};
+        let mut chat=ai_chat::open(&base,&token,"测试时间",None,&[]).unwrap();
+        let mut answer=Message::default();
+        let mut ended=false;
+        while let Some(event)=chat.recv().await {
+            match event {Event::Done=>{ended=true;break},Event::Failure(e)=>panic!("fixture chat failed: {e}"),e=>ai_chat::apply(&mut answer,e)}
+        }
+        assert!(ended);
+        assert_eq!(answer.content,"本机问片完成");
+        assert!(answer.tool_calls.iter().any(|t|t.name=="get_current_time" && t.ok==Some(true)));
+        use moontv_native::admin;
+        use moontv_native::admin_catalog::{self as catalog,Kind};
+        for (kind, mut draft) in [
+            (Kind::Category,serde_json::json!({"name":"隔离分类","query":"fixture-cat","type":"movie"})),
+            (Kind::Room,serde_json::json!({"name":"隔离直播间","platform":"huya","roomId":"fixture-test"})),
+            (Kind::Source,serde_json::json!({"name":"隔离片源","key":"fixture-new","api":base,"detail":""})),
+        ]{
+            let before=catalog::list(&base,&token,kind).await.unwrap();
+            catalog::change(&base,&token,kind,&before,None,"add",&draft).await.expect("add isolated directory row");
+            let rows=catalog::list(&base,&token,kind).await.unwrap();
+            let i=rows.iter().position(|r|r["name"]==draft["name"]).unwrap();
+            catalog::change(&base,&token,kind,&rows,Some(i),"disable",&draft).await.unwrap();
+            assert!(catalog::change(&base,&token,kind,&rows,Some(i),"delete",&draft).await.is_err(),"reject stale row");
+            let mut rows=catalog::list(&base,&token,kind).await.unwrap();
+            assert_eq!(rows[i]["disabled"],true);
+            if kind!=Kind::Category{
+                draft["name"]=serde_json::json!("隔离更新");
+                catalog::change(&base,&token,kind,&rows,Some(i),"edit",&draft).await.unwrap();
+                rows=catalog::list(&base,&token,kind).await.unwrap();
+                assert_eq!(rows[i]["name"],draft["name"]);
+            }
+            if kind==Kind::Source{
+                for (op,property,expected) in [
+                    ("update_weight","weight",serde_json::json!(78)),
+                    ("toggle_special_source","nativeSpecial",serde_json::json!(true)),
+                    ("toggle_client_ad","nativeClientAd",serde_json::json!(true)),
+                ]{
+                    catalog::change(&base,&token,kind,&rows,Some(i),op,&serde_json::json!({"weight":78})).await.unwrap();
+                    rows=catalog::list(&base,&token,kind).await.unwrap();
+                    assert_eq!(rows[i][property],expected);
+                }
+            }
+            let idx=if i>0{
+                catalog::change(&base,&token,kind,&rows,Some(i),"up",&draft).await.unwrap();
+                rows=catalog::list(&base,&token,kind).await.unwrap();
+                assert_eq!(rows[i-1]["name"],draft["name"]);i-1
+            }else{i};
+            catalog::change(&base,&token,kind,&rows,Some(idx),"delete",&draft).await.unwrap();
+            assert_eq!(catalog::list(&base,&token,kind).await.unwrap().len(),before.len());
+        }
+        verify_script_registry(&base,&token).await;
+        {
+            let k=Kind::Source;
+            let rows=catalog::list(&base,&token,k).await.unwrap();
+            let i=rows.iter().position(|s|s["key"]=="fixture-c").unwrap();
+            catalog::change(&base,&token,k,&rows,Some(i),"toggle_special_source",&serde_json::json!({})).await.unwrap();
+            let normal=api::source_sites(&base,&token).await.unwrap();
+            let special=api::source_sites_scoped(&base,&token,true).await.unwrap();
+            assert!(normal.iter().all(|s|s.key!="fixture-c") && special.iter().any(|s|s.key=="fixture-c"));
+            let regular=api::search(&base,&token,"回声档案").await.unwrap();
+            let results=api::search_scoped(&base,&token,"回声档案",true).await.unwrap();
+            assert!(regular.iter().all(|c|c.source!="fixture-c"));
+            let c=results.iter().find(|c|c.source=="fixture-c").unwrap();
+            assert!(c.special && api::detail(&base,&token,&c.source,&c.id,Some(c)).await.unwrap().special);
+            assert!(api::detail(&base,&token,&c.source,&c.id,None).await.is_err());
+            let rows=catalog::list(&base,&token,k).await.unwrap();
+            catalog::change(&base,&token,k,&rows,Some(i),"toggle_special_source",&serde_json::json!({})).await.unwrap();
+        }
+        let overview=admin::overview(&base,&token).await.expect("owner overview");
+        assert_eq!(overview.role,"owner");
+        let group=admin::display_group(&base,&token,"AIConfig").await.unwrap();
+        let model=admin::fields().iter().find(|f|f.group=="AIConfig" && f.key=="OpenAIModel").unwrap();
+        assert!(!group["OpenAIApiKey"].value.contains("fixture"));
+        admin::set_field(&base,&token,model,"fixture-revised",&group["OpenAIModel"].fingerprint).await.expect("update isolated model and reread");
+        let changed=admin::display_group(&base,&token,"AIConfig").await.unwrap();
+        assert_eq!(changed["OpenAIApiKey"].fingerprint,group["OpenAIApiKey"].fingerprint);
+        assert!(admin::set_field(&base,&token,model,"stale",&group["OpenAIModel"].fingerprint).await.is_err());
+        admin::set_field(&base,&token,model,&group["OpenAIModel"].value,&changed["OpenAIModel"].fingerprint).await.unwrap();
+        let scoped="native-admin-fixture";
+        admin::user_action(&base,&token,"add",scoped,"fixture-account-only").await.unwrap();
+        assert_eq!(admin::users(&base,&token,1,scoped).await.unwrap().total,1);
+        verify_group_access(&base,&token,scoped).await;
+        admin::user_action(&base,&token,"ban",scoped,"").await.unwrap();
+        assert!(admin::users(&base,&token,1,scoped).await.unwrap().users[0].banned);
+        admin::user_action(&base,&token,"unban",scoped,"").await.unwrap();
+        admin::user_action(&base,&token,"deleteUser",scoped,"").await.unwrap();
+        assert!(admin::users(&base,&token,1,scoped).await.unwrap().users.is_empty());
+        use moontv_native::server_download;
+        let media_base = require("MOONTV_CONTRACT_FIXTURE_MEDIA");
+        {
+            // A second, controlled instance with the legacy mobile resource routes.
+            // Only the fixture's own dummy credential may reach this port.
+            let adapter=format!("{}/",media_base.trim_end_matches('/'));
+            let key="isolated-acg-adapter";
+            api_transport::install(&adapter,key,"localstorage");
+            for provider in 0..4 {
+                let page=moontv_native::acg::search(&adapter,key,provider,"本机原创样片",1).await.unwrap();
+                assert_eq!(page.rows.len(),1);assert_eq!(page.rows[0].title,"本机原创样片");
+                assert!(moontv_native::acg::public_link(&page.rows[0].torrent_url,true).is_some());
+                assert_eq!(page.more,provider==0);
+            }
+            let last=moontv_native::acg::search(&adapter,key,0,"本机原创样片",2).await.unwrap();
+            assert!(last.rows.is_empty() && !last.more);
+            let missing=format!("{adapter}without-adapter/");
+            api_transport::install(&missing,key,"localstorage");
+            assert!(matches!(moontv_native::acg::search(&missing,key,0,"本机原创样片",1).await,Err(ApiError::Http(404))));
+            api_transport::install(&base,&token,&login.storage);
+        }
+        {
+            use moontv_native::catalog_channels::{Channels,movies};
+            let mut channels=Channels::default();
+            for key in ["doubanDataSource", "doubanDataSourceBackup"] {channels.set(key,"custom").unwrap();}
+            channels.set("doubanProxyUrl",&format!("{media_base}/catalog-unavailable?url=")).unwrap();
+            channels.set("doubanProxyUrlBackup",&format!("{media_base}/catalog-backup?url=")).unwrap();
+            let query=moontv_native::discover::Query::Categories {kind:"movie",category:"热门".into(), type_:"全部".into(),start:12,limit:12};
+            let rows=movies(&base,&token,&query,&channels).await.expect("fallback to a distinct custom proxy with no account credentials");
+            assert_eq!(rows.len(),1);
+            assert_eq!(rows[0].id,"fixture-catalog");
+            assert_eq!(rows[0].title,"备用渠道作品");
+        }
+        use moontv_native::offline;
+        assert!(require("MOONTV_DATA_DIR").contains("moontv-nsh-contract-"));
+        let dir_user="offline-fixture";
+        let data=std::path::PathBuf::from(require("MOONTV_DATA_DIR"));
+        let export_dir=data.parent().unwrap().join("offline-exports");
+        std::fs::create_dir(&export_dir).unwrap();
+        assert!(offline::export::choose_directory(dir_user,&data).is_err());
+        offline::export::choose_directory(dir_user,&export_dir).unwrap();
+        assert!(offline::export::chosen_directory("other-profile").is_none());
+        verify_offline_resume(dir_user,&media_base).await;
+        for (i,slug) in ["master.m3u8","range/index.m3u8","clip.mp4","enc-ts/index.m3u8","enc-fmp4/index.m3u8"].iter().enumerate(){
+            let e=offline::Episode{source:"fixture-a".into(),id:"cache".into(),index:i,title:"离线样片".into(),..Default::default()};
+            let origin=format!("{}/media/{slug}",media_base.trim_end_matches('/'));
+            let automatic = i==2;
+            let prefs = offline::Options {mode: if automatic {offline::Destination::Filesystem}else{offline::Destination::Indexeddb},
+                segments:4,..Default::default()};
+            if automatic {std::fs::write(export_dir.join("MoonTVPlus-离线样片-3.mp4"),b"existing export").unwrap();}
+            offline::start_with(dir_user,e.clone(),Some(&origin),prefs).unwrap();
+            let task=tokio::time::timeout(std::time::Duration::from_secs(30),async{loop{
+                if let Some(t)=offline::tasks(dir_user).into_iter().find(|t|t.episode==e && matches!(t.phase.as_str(),"已完成"|"失败")){break t;}
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }}).await.unwrap();
+            assert_eq!(task.phase,"已完成","{}",task.message);
+            let (folder,entry)=offline::complete(dir_user,&e).unwrap();
+            assert!(offline::complete("other-profile",&e).is_none());
+            let ext=offline::export::extension(dir_user,&e).unwrap();
+            let dest=std::path::PathBuf::from(require("MOONTV_DATA_DIR")).join(format!("fixture-{i}.{ext}"));
+            offline::export::save(dir_user,&e,&dest).unwrap();
+            let merged=std::fs::read(dest).unwrap();
+            if automatic {
+                let copy=export_dir.join("MoonTVPlus-离线样片-3 (1).mp4");
+                tokio::time::timeout(std::time::Duration::from_secs(5),async{while !copy.exists(){
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }}).await.unwrap();
+                assert_eq!(std::fs::read(copy).unwrap(),merged);
+                assert_eq!(std::fs::read(export_dir.join("MoonTVPlus-离线样片-3.mp4")).unwrap(),b"existing export");
+            }
+            if ext=="ts"{assert_eq!(merged[0],0x47);assert_eq!(merged[188],0x47);}else{assert_eq!(&merged[4..8],b"ftyp");}
+            let link=offline::playback(dir_user,&e).unwrap();
+            let response=ureq::get(&link).set("Range","bytes=0-15").call().unwrap();
+            assert_eq!(response.status(),206);
+            if i<2{
+                let listing=std::fs::read_to_string(folder.join(entry)).unwrap();
+                assert!(listing.starts_with("#EXTM3U") && !listing.contains("http"));
+                let seg=task.sizes.keys().find(|n|n.ends_with(".m4s") || n.ends_with(".ts")).unwrap();
+                std::fs::remove_file(folder.join(seg)).unwrap();
+                assert!(offline::complete(dir_user,&e).is_none());
+            }
+            offline::reset();
+            assert!(ureq::get(&link).call().is_err());
+            offline::remove(dir_user,&e).unwrap();
+        }
+        let hls = format!("{}/media/ts/index.m3u8",media_base.trim_end_matches('/'));
+        server_download::create(&base,&token,"fixture-a","stored",0,"测试下载",&hls).await.expect("submit isolated download");
+        let completed=tokio::time::timeout(std::time::Duration::from_secs(45),async{
+            loop {
+                let tasks=server_download::tasks(&base,&token).await.unwrap();
+                let row=tasks.iter().find(|t|t.video_id=="stored").unwrap();
+                assert_ne!(row.status,"error","download failed: {:?}",row.error_message);
+                if row.status=="completed"{break row.clone();}
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            }
+        }).await.expect("download must complete");
+        let playlist=server_download::playlist(&base,&completed.source,&completed.video_id,0).unwrap();
+        let content=api_transport::send(api_transport::request(playlist.clone(),&token),15).await.unwrap();
+        assert!(content.text().contains("#EXTM3U"));
+        use moontv_native::relay;
+        relay::start().expect("bind loopback relay");
+        relay::configure(&base, &token);
+        let master=format!("{}/media/master.m3u8",std::env::var("MOONTV_CONTRACT_FIXTURE_MEDIA").unwrap().trim_end_matches('/'));
+        let sample=moontv_native::source_speed::sample(master,false,4000).await.expect("bounded HLS throughput");
+        assert!(sample.kbps>0.0);
+        let script_media=format!("{}/header-media/index.m3u8",std::env::var("MOONTV_CONTRACT_FIXTURE_MEDIA").unwrap().trim_end_matches('/'));
+        let headers=std::collections::BTreeMap::from([("X-Fixture-Media".to_string(),"scoped-only".to_string())]);
+        let signed=relay::script_url(&script_media,&headers).unwrap();
+        let child_manifest=ureq::get(&signed).call().expect("source headers with no instance token").into_string().unwrap();
+        let child=child_manifest.lines().find(|l|l.starts_with("http")).unwrap();
+        assert_eq!(ureq::get(child).call().unwrap().into_string().unwrap(),"fixture scoped segment");
+        let hits=||ureq::get(&script_media.replace("index.m3u8","hits")).set("X-Fixture-Media","scoped-only").call().unwrap().into_string().unwrap().parse::<u32>().unwrap();
+        let before=hits();
+        assert_eq!(relay::prepare(&signed,2,&Default::default()),Some(1));
+        assert_eq!(relay::claim(&signed),Some(signed.clone()));
+        assert_eq!(hits(),before+1);
+        let part=ureq::get(child).set("Range","bytes=0-6").call().unwrap();
+        assert_eq!(part.status(),206);
+        assert_eq!(part.into_string().unwrap(),"fixture");
+        assert_eq!(hits(),before+1,"playback consumed the prepared bytes");
+        let handoff=relay::external_url(&signed).expect("same scoped headers on timed external handoff");
+        assert!(ureq::get(&handoff).call().is_ok());
+        let wrong=child.replace("&s=", "&s=x");
+        assert!(matches!(ureq::get(&wrong).call(),Err(ureq::Error::Status(403,_))));
+        let native = relay::url(&playlist).expect("session media URL");
+        let external = relay::external_url(&native).expect("bounded external access");
+        let manifest = ureq::get(&external).call().expect("open exported playlist")
+            .into_string().unwrap();
+        let segment = manifest.lines().find(|line| !line.is_empty() && !line.starts_with('#'))
+            .expect("playlist must have an actual media segment");
+        assert_eq!(ureq::get(segment).call().expect("open child media").status(), 200);
+        relay::clear();
+        assert!(matches!(ureq::get(segment).call(), Err(ureq::Error::Status(403, _))));
+        server_download::change(&base,&token,&completed.id,true).await.expect("delete isolated download");
+        use moontv_native::danmaku;
+        let shows = danmaku::search(&base,&token,"回声").await.unwrap();
+        let eps = danmaku::episodes(&base,&token,shows[0].id).await.unwrap();
+        assert_eq!(danmaku::matched(&base,&token,"回声 第二集").await.unwrap(),eps);
+        let timed = danmaku::comments(&base,&token,eps[0].id).await.unwrap();
+        assert_eq!(timed[0].at,2.5);
+        assert_eq!(timed[0].message,"第二幕");
+        let rules = [danmaku::Rule{keyword:"第.幕".into(),kind:"regex".into(),enabled:true,id:None}];
+        danmaku::save_rules(&base,&token,&rules).await.unwrap();
+        let read_rules=danmaku::rules(&base,&token).await.unwrap();
+        assert_eq!(read_rules,rules);
+        assert!(danmaku::compile_rules(&read_rules).unwrap().is_match(&timed[0].message));
+        let rooms=moontv_native::live::rooms(&base,&token).await.expect("read authorized rooms");
+        assert_eq!(rooms[0].name,"本地直播间");
+        assert!(moontv_native::live::media(&base,&token,&Default::default(),&rooms[0]).await.is_err());
+        let stations = moontv_native::live::sources(&base, &token).await.expect("read M3U sources");
+        let station = stations.iter().find(|s| s.key == "fixture-live").unwrap();
+        let channels = moontv_native::live::channels(&base,&token,&station.key).await.expect("fetch and parse local M3U");
+        let channel = channels.iter().find(|c| c.tvg_id == "fixture-tv").unwrap();
+        assert_eq!(channel.name,"本地频道");
+        let stream = moontv_native::live::media(&base,&token,station,channel).await.expect("precheck live manifest");
+        assert!(stream.starts_with(&base) && stream.contains("api/proxy/m3u8"));
+        let epg = moontv_native::live::programs(&base,&token,&station.key,&channel.tvg_id).await.expect("XMLTV fixture EPG");
+        let guide=moontv_native::live::guide_text(&epg,api_transport::now_ms() as i64/1000);
+        assert!(guide.contains("午间回声") && guide.contains("下个节目") && guide.contains("正在播出") && guide.contains("接下来"),"{}",guide);
+        let notifications = api::notifications(&base, &token).await.expect("read isolated inbox");
+        assert_eq!(notifications.iter().filter(|n|!n.read).count(),2);
+        assert_eq!(api::unread_favorite_updates(&notifications).get("fixture-a+1001"),Some(&2));
+        let notice=notifications.iter().find(|n|n.id=="fixture-release").unwrap();
+        assert_eq!(notice.updated_work().unwrap().candidates[0].key(),"fixture-a+1001");
+        api::change_notification(&base,&token,api::NotificationAction::Read(notice.id.clone())).await.unwrap();
+        assert_eq!(api::notifications(&base,&token).await.unwrap().iter().filter(|n|!n.read).count(),1);
+        api::change_notification(&base,&token,api::NotificationAction::Delete(notice.id.clone())).await.unwrap();
+        assert_eq!(api::notifications(&base,&token).await.unwrap()[0].id,"fixture-info");
+        api::change_notification(&base, &token, api::NotificationAction::Clear).await.expect("clear isolated inbox");
+        let _ = moontv_native::account::email_settings(&base,&token).await.expect("read email preference");
+        let _ = moontv_native::account::devices(&base,&token).await.expect("list sessions");
         let metadata = api_transport::token_metadata(&token).expect("token metadata");
         let access_ms = metadata["timestamp"].as_u64().expect("timestamp");
         let refresh_ms = metadata["refreshExpires"].as_u64().expect("refreshExpires");
@@ -500,6 +801,22 @@ fn live_contract() {
         assert!(stored_portrait.duanju, "is_duanju survives the round trip");
         assert!((stored_portrait.position - 42.0).abs() < 0.001);
 
+        use moontv_native::model::LibraryList;
+        assert!(api::delete_library_selection(&base, &token, LibraryList::History, &Default::default()).await.is_err());
+        assert!(api::delete_library_selection(&base, &token, LibraryList::History, &[("bad".into(),0)].into()).await.is_err());
+        let mut other = progress.clone();
+        other.id = "kept".into();
+        other.key = format!("{}+kept", other.source);
+        api::save_progress(&base, &token, &other).await.unwrap();
+        let stale = [(progress.key.clone(),progress.updated_at.saturating_sub(1))].into();
+        let kept = api::delete_library_selection(&base, &token, LibraryList::History, &stale).await.unwrap();
+        assert_eq!(kept, vec![progress.key.clone()]);
+        let selected = [(progress.key.clone(),progress.updated_at)].into();
+        assert!(api::delete_library_selection(&base, &token, LibraryList::History, &selected).await.unwrap().is_empty());
+        let remaining = api::playrecords(&base, &token).await.unwrap();
+        assert!(remaining.iter().any(|r| r.key == other.key));
+        assert!(!remaining.iter().any(|r| r.key == progress.key));
+
         // --- transparent refresh ---------------------------------------
         let stale = stale_token(&token, |value| {
             value["timestamp"] = serde_json::json!(
@@ -552,6 +869,424 @@ fn live_contract() {
             .expect("favorites");
         assert!(empty.is_empty(), "deleting by key clears only that entry");
 
+        let member = "fixture_member";
+        let first = "isolated-member-pass";
+        let second = "isolated-member-updated";
+        assert!(moontv_native::account::register(&base, member, first, "").await.is_err());
+        assert!(moontv_native::account::register(&base, member, first, "invalid-fixture").await.is_err());
+        moontv_native::account::register(&base, member, first, "local-invite-only").await.expect("register invited fixture member");
+        assert!(moontv_native::account::register(&base, member, first, "local-invite-only").await.is_err());
+        let member_session = api::login(&base, member, first).await.expect("member login");
+        {
+            let tv_owner=api::authenticate(&base,&user,&pass).await.expect("fresh owner session");
+            let owner_tv=tv::TelevisionReceiver::register(&base,&tv_owner.token).await.expect("owner receiver");
+            let member_tv=tv::TelevisionReceiver::register(&base,&member_session.token).await.expect("member receiver");
+            for (credential, own, other) in [(&tv_owner.token, owner_tv.id(),member_tv.id()), (&member_session.token,member_tv.id(),owner_tv.id())] {
+                api_transport::install(&base,credential,&member_session.storage);
+                let visible=tv::devices(&base,credential).await.unwrap();
+                assert!(visible.iter().any(|d|d.device_id==own));
+                assert!(!visible.iter().any(|d|d.device_id==other));
+            }
+        }
+        let prefs = moontv_native::account::EmailSettings {
+            email: "member@example.invalid".into(),
+            email_notifications: true,
+        };
+        let saved = moontv_native::account::save_email(&base, &member_session.token, &prefs).await.expect("save member email");
+        assert_eq!(saved,prefs);
+        moontv_native::account::change_password(&base,&member_session.token,second).await.expect("change member password");
+        assert!(api::login(&base,member,first).await.is_err());
+        api::login(&base,member,second).await.expect("member login after password change");
+
+        if env("MOONTV_DISPOSABLE_CONFIG").as_deref()==Some("temporary-sqlite"){
+            use moontv_native::admin_recovery::{self as recovery, Action};
+            let owner=api::login(&base,&user,&pass).await.unwrap();
+            verify_delivery(&base,&owner.token,&require("MOONTV_CONTRACT_FIXTURE_MEDIA")).await;
+            verify_admin_live_and_migration(&base,&owner.token).await;
+            let original=recovery::preview(&base,&owner.token).await.unwrap();
+            let backup=recovery::backup(&base,&owner.token,"fixture",&original).await.unwrap();
+            recovery::execute(&base,&owner.token,"fixture",Action::Reload,&original,None).await.unwrap();
+            let before=recovery::preview(&base,&owner.token).await.unwrap();
+            assert!(recovery::execute(&base,&owner.token,"other-profile",Action::Reset,&before,Some(&backup)).await.is_err());
+            recovery::execute(&base,&owner.token,"fixture",Action::Reset,&before,Some(&backup)).await.unwrap();
+            let after=recovery::preview(&base,&owner.token).await.unwrap(); assert_ne!(after,before);
+            recovery::execute(&base,&owner.token,"fixture",Action::Restore,&after,Some(&backup)).await.unwrap();
+            assert_eq!(recovery::preview(&base,&owner.token).await.unwrap(),before);
+        }
         println!("live contract: client paths verified against {base}");
     });
+}
+
+async fn verify_offline_resume(profile: &str, base: &str) {
+    use moontv_native::offline::{self, Episode};
+    use std::time::Duration;
+    let e = Episode {
+        source: "fixture".into(),
+        id: "resume".into(),
+        title: "中断与修复".into(),
+        ..Default::default()
+    };
+    let url = format!("{}/resume/index.m3u8", base.trim_end_matches('/'));
+    let wait = |phase: &'static str, min: u64| {
+        let e = e.clone();
+        async move {
+            tokio::time::timeout(Duration::from_secs(15), async {
+                loop {
+                    if offline::tasks(profile)
+                        .iter()
+                        .any(|t| t.episode == e && t.phase == phase && t.objects as u64 >= min)
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("offline task reached expected phase");
+        }
+    };
+    offline::start(profile, e.clone(), Some(&url)).unwrap();
+    wait("下载中", 1).await;
+    offline::pause(profile, &e);
+    wait("已暂停", 1).await;
+    assert!(offline::playback(profile, &e).is_none());
+    offline::start(profile, e.clone(), None).unwrap();
+    wait("已完成", 3).await;
+    let (folder, _) = offline::complete(profile, &e).unwrap();
+    let damaged = std::fs::read_dir(&folder)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| std::fs::read(p).ok().is_some_and(|b| b == vec![18; 1024]))
+        .unwrap();
+    std::fs::write(&damaged, vec![55; 1024]).unwrap();
+    offline::start(profile, e.clone(), None).unwrap();
+    wait("已完成", 3).await;
+    assert_eq!(std::fs::read(damaged).unwrap(), vec![18; 1024]);
+    let hits: Vec<u32> = serde_json::from_str(
+        &ureq::get(&format!("{base}/resume/hits"))
+            .call()
+            .unwrap()
+            .into_string()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(hits[0], 1, "completed segment must be reused");
+    assert_eq!(hits[2], 2, "same-size corruption must be repaired once");
+    offline::remove(profile, &e).unwrap();
+}
+
+async fn verify_script_registry(base: &str, token: &str) {
+    use moontv_native::admin_scripts as scripts;
+    use serde_json::json;
+    let (empty, template) = scripts::list(base, token).await.unwrap();
+    let body = json!({"action":"save","key":"native-fixture","name":"隔离脚本","code":template,"enabled":false});
+    let saved = scripts::update(base, token, &empty, body.clone())
+        .await
+        .unwrap();
+    let id = saved["item"]["id"].as_str().unwrap();
+    let (rows, _) = scripts::list(base, token).await.unwrap();
+    for hook in scripts::HOOKS {
+        let outcome=scripts::test(base,token,&body,hook,r#"{"keyword":"本地夹具","sourceId":"main","id":"1","page":1,"playUrl":"fixture.mp4","episodeIndex":0}"#,"{}").await.unwrap();
+        assert_eq!(outcome["ok"], true, "{hook}: {outcome}");
+        assert!(outcome["durationMs"].is_number() && outcome["logs"].is_array());
+    }
+    let invalid = json!({"key":"broken","name":"坏语法","code":"return {"});
+    assert_eq!(
+        scripts::test(base, token, &invalid, "getSources", "{}", "{}")
+            .await
+            .unwrap()["ok"],
+        false
+    );
+    scripts::update(
+        base,
+        token,
+        &rows,
+        json!({"action":"toggle_enabled","id":id}),
+    )
+    .await
+    .unwrap();
+    assert!(
+        scripts::update(base, token, &rows, json!({"action":"delete","id":id}))
+            .await
+            .is_err()
+    );
+    let (rows, _) = scripts::list(base, token).await.unwrap();
+    scripts::update(base, token, &rows, json!({"action":"delete","id":id}))
+        .await
+        .unwrap();
+    let (now, _) = scripts::list(base, token).await.unwrap();
+    assert_eq!(now.len(), empty.len());
+}
+
+async fn verify_group_access(base: &str, token: &str, username: &str) {
+    use moontv_native::admin_access::{self as access, Group};
+    let name = "回环测试组";
+    let first = Group {
+        name: name.into(),
+        enabled_apis: vec!["fixture-a".into()],
+        permissions: vec!["live".into()],
+    };
+    access::change_group(base, token, None, &first, false)
+        .await
+        .expect("add test group");
+    assert!(
+        access::change_group(base, token, None, &first, false)
+            .await
+            .is_err()
+    );
+    {
+        use moontv_native::settings_sync as cloud;
+        let signed = moontv_native::api::login(base, username, "fixture-account-only")
+            .await
+            .unwrap();
+        assert_eq!(cloud::mode(base, &signed.token).await.unwrap(), "auto");
+        let empty = cloud::pull(base, &signed.token).await.unwrap();
+        let mut prefs = moontv_native::model::Settings::default();
+        let current = cloud::values(&prefs);
+        let uploaded = cloud::backup(base, &signed.token, &empty, &current)
+            .await
+            .unwrap();
+        assert!(uploaded.timestamp.is_some());
+        assert!(
+            cloud::backup(base, &signed.token, &empty, &current)
+                .await
+                .is_err()
+        );
+        prefs.seek_seconds = 17;
+        let local = cloud::values(&prefs);
+        let changed = cloud::backup(base, &signed.token, &uploaded, &local)
+            .await
+            .unwrap();
+        prefs.seek_seconds = 2;
+        let edited = cloud::values(&prefs);
+        assert!(cloud::merge(&current, &edited, &changed.data).is_err());
+        cloud::apply(&mut prefs, &changed.data).unwrap();
+        assert_eq!(prefs.seek_seconds, 17);
+        // The test has a single session-bound transport, just like the application.
+        // Restore its owner binding before testing the admin-only operations below.
+        moontv_native::api_transport::install(base, token, "d1");
+    }
+    let before = access::user(base, token, username).await.unwrap();
+    let assigned = access::assign(base, token, &before, true, &[name.into()])
+        .await
+        .expect("assign test group");
+    assert!(
+        access::assign(base, token, &before, true, &[])
+            .await
+            .is_err()
+    );
+    let restricted = access::assign(base, token, &assigned, false, &["fixture-c".into()])
+        .await
+        .expect("set per-user sources");
+    assert_eq!(restricted.tags, assigned.tags);
+    let second = "batch-member-fixture";
+    moontv_native::admin::user_action(base, token, "add", second, "batch-test-only")
+        .await
+        .unwrap();
+    let names = vec![username.to_owned(), second.to_owned()];
+    let both = access::batch_members(base, token, &names).await.unwrap();
+    access::assign_batch(base, token, &both, &[name.into()])
+        .await
+        .unwrap();
+    assert!(access::assign_batch(base, token, &both, &[]).await.is_err());
+    let batch = access::batch_members(base, token, &names).await.unwrap();
+    assert!(batch.iter().all(|u| u.tags == [name]));
+    let member = moontv_native::api::login(base, second, "batch-test-only")
+        .await
+        .unwrap();
+    let sites = moontv_native::api::source_sites(base, &member.token)
+        .await
+        .unwrap();
+    assert!(
+        sites.iter().any(|s| s.key == "fixture-a") && !sites.iter().any(|s| s.key == "fixture-c")
+    );
+    assert!(access::directory(base, &member.token).await.is_err());
+    moontv_native::api_transport::install(base, token, "d1");
+    moontv_native::admin::user_action(base, token, "deleteUser", second, "")
+        .await
+        .unwrap();
+    let inherited = access::assign(base, token, &restricted, false, &[])
+        .await
+        .expect("inherit sources");
+    assert!(inherited.enabled_apis.is_empty());
+    let changed = Group {
+        permissions: vec!["web_live".into()],
+        ..first.clone()
+    };
+    access::change_group(base, token, Some(&first), &changed, false)
+        .await
+        .unwrap();
+    assert!(
+        access::change_group(base, token, Some(&first), &first, true)
+            .await
+            .is_err()
+    );
+    access::change_group(base, token, Some(&changed), &changed, true)
+        .await
+        .unwrap();
+    assert!(
+        access::user(base, token, username)
+            .await
+            .unwrap()
+            .tags
+            .is_empty()
+    );
+}
+
+async fn verify_delivery(base: &str, token: &str, fixture: &str) {
+    use moontv_native::{admin, model::api_url};
+    use serde_json::{Value, json};
+    let fixture = fixture.trim_end_matches('/');
+    assert_eq!(
+        url::Url::parse(fixture).unwrap().host_str(),
+        Some("127.0.0.1")
+    );
+    let stats = || async {
+        let req = api_transport::request(format!("{fixture}/fixture-delivery"), "");
+        serde_json::from_str::<Value>(api_transport::send(req, 8).await.unwrap().text()).unwrap()
+    };
+    let before = stats().await;
+    for (path, config) in [
+        (
+            "api/admin/email",
+            json!({"enabled":true,"provider":"smtp","smtp":{"host":"127.0.0.1","port":before["smtpPort"],"secure":false,"user":"fixture","password":"test","from":"instance@example.invalid"}}),
+        ),
+        (
+            "api/admin/telegram",
+            json!({"enabled":true,"botToken":"fixture-token","botUsername":"fixture_bot","webhookSecret":"fixture-secret","apiBaseUrl":fixture}),
+        ),
+    ] {
+        let mut req = api_transport::request(api_url(base, path), token);
+        req.method = "POST".into();
+        req.headers
+            .push(("Content-Type".into(), "application/json".into()));
+        req.body = json!({"action":"save","config":config})
+            .to_string()
+            .into_bytes();
+        api_transport::send(req, 10).await.unwrap();
+    }
+    admin::test_delivery(base, token, "EmailConfig", "recipient@example.invalid")
+        .await
+        .unwrap();
+    admin::test_delivery(base, token, "TelegramConfig", "1337")
+        .await
+        .unwrap();
+    admin::register_webhook(base, token).await.unwrap();
+    let after = stats().await;
+    for k in ["email", "sendMessage", "setWebhook", "setMyCommands"] {
+        assert_eq!(
+            after[k].as_u64(),
+            Some(before[k].as_u64().unwrap() + 1),
+            "{k}"
+        );
+    }
+    let d = admin::discover(base, token, &format!("{fixture}/issuer"))
+        .await
+        .unwrap();
+    admin::apply_discovery(base, token, &d).await.unwrap();
+    assert!(admin::apply_discovery(base, token, &d).await.is_err());
+}
+
+async fn verify_admin_live_and_migration(base: &str, token: &str) {
+    use moontv_native::{
+        admin_catalog::{self as ac, LiveChange},
+        admin_recovery::{self as ar, Action},
+        model::api_url,
+    };
+    use serde_json::{Value, json};
+    let initial = ac::live_options(base, token).await.unwrap();
+    let hours = initial.interval + 1;
+    let (changed, _) = ac::change_live_options(base, token, &initial, LiveChange::Interval(hours))
+        .await
+        .unwrap();
+    assert_eq!(changed.interval, hours);
+    assert!(
+        ac::change_live_options(base, token, &initial, LiveChange::Interval(hours + 1))
+            .await
+            .is_err()
+    );
+    let (new, _) =
+        ac::change_live_options(base, token, &changed, LiveChange::Rooms(!changed.rooms))
+            .await
+            .unwrap();
+    assert_eq!(new.rooms, !changed.rooms);
+    let (_, message) = ac::change_live_options(base, token, &new, LiveChange::Refresh)
+        .await
+        .unwrap();
+    assert!(message.contains("未读到频道"));
+    let initial_config = async {
+        let req = api_transport::request(api_url(base, "api/admin/config"), token);
+        serde_json::from_str::<Value>(api_transport::send(req, 10).await.unwrap().text())
+                .unwrap()["Config"]
+                .clone()
+    }
+    .await;
+    let write = |config: Value| async move {
+        let mut req = api_transport::request(api_url(base, "api/admin/config"), token);
+        req.method = "POST".into();
+        req.headers
+            .push(("Content-Type".into(), "application/json".into()));
+        req.body = config.to_string().into_bytes();
+        api_transport::send(req, 10).await.unwrap();
+    };
+    let mut config = initial_config.clone();
+    config["UserConfig"]["Users"] = json!([{"username":"fixture-legacy-oidc","role":"user","oidcSub":"fixture-identity","tags":[],"enabledApis":[],"banned":false}]);
+    write(config).await;
+    let fingerprint = ar::preview(base, token).await.unwrap();
+    let protected = ar::backup(base, token, "fixture", &fingerprint)
+        .await
+        .unwrap();
+    // This instance normalizes the legacy list to owner-only during config writes.
+    let result = ar::execute(
+        base,
+        token,
+        "fixture",
+        Action::Migrate,
+        &fingerprint,
+        Some(&protected),
+    )
+    .await;
+    assert!(matches!(result,Err(ApiError::BadResponse(ref m)) if m.contains("没有需要迁移")));
+    assert!(
+        moontv_native::admin_access::user(base, token, "fixture-legacy-oidc")
+            .await
+            .is_err()
+    );
+    write(initial_config).await;
+}
+
+#[test]
+fn manual_legacy_migration() {
+    use moontv_native::admin_recovery as recovery;
+    let Some(base) = env("MOONTV_MIGRATION_BASE") else {
+        return;
+    };
+    assert_eq!(
+        url::Url::parse(&base).unwrap().host_str(),
+        Some("127.0.0.1")
+    );
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let token = &require("MOONTV_MIGRATION_TOKEN");
+            api_transport::install(&base, token, "d1");
+            let preview = recovery::migration_preview(&base, token).await.unwrap();
+            let saved = recovery::backup(&base, token, "migration-fixture", &preview)
+                .await
+                .unwrap();
+            recovery::execute(
+                &base,
+                token,
+                "migration-fixture",
+                recovery::Action::Migrate,
+                &preview,
+                Some(&saved),
+            )
+            .await
+            .unwrap();
+            assert!(recovery::migration_preview(&base, token).await.is_err());
+        });
 }

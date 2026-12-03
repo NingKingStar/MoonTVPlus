@@ -9,6 +9,9 @@ use std::path::PathBuf;
 /// local favorites/history. `MOONTV_DATA_DIR` keeps side-by-side test runs
 /// apart; otherwise this is the user's roaming app data.
 fn data_dir() -> Option<PathBuf> {
+    if moontv_native::visual_preview::isolated() {
+        return Some(moontv_native::visual_preview::data_dir());
+    }
     if let Some(dir) = std::env::var_os("MOONTV_DATA_DIR").filter(|dir| !dir.is_empty()) {
         return Some(PathBuf::from(dir));
     }
@@ -27,9 +30,18 @@ fn main() -> impl std::process::Termination {
         ),
         nsh_platform_windows::AppOptions {
             title: "MoonTVPlus".to_owned(),
-            app_id: "org.moontvplus.desktop-nsh.p0".to_owned(),
+            notifications: true,
+            app_id: if moontv_native::visual_preview::trial() {
+                "org.moontvplus.desktop-nsh.appearance-trial"
+            } else if moontv_native::visual_preview::isolated() {
+                "org.moontvplus.desktop-nsh.visual-preview"
+            } else {
+                "org.moontvplus.desktop-nsh.p0"
+            }
+            .to_owned(),
             size: (1440, 900),
             appearance: nsh_core::platform::Appearance::Dark,
+            background: moontv_native::visual_preview::background(),
             data_dir: data_dir(),
             ..Default::default()
         },

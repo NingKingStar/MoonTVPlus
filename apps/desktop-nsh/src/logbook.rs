@@ -31,9 +31,13 @@ pub fn event(kind: &str, value: Value) {
         "value": value,
     });
     log::info!("{row}");
-    let path = std::env::var("MOONTV_LOG")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|_| default_log_path());
+    let path = if crate::visual_preview::isolated() {
+        crate::visual_preview::data_dir().join("product.jsonl")
+    } else {
+        std::env::var("MOONTV_LOG")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|_| default_log_path())
+    };
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -48,23 +52,32 @@ pub fn event(kind: &str, value: Value) {
 pub fn safe_url(raw: &str) -> String {
     match url::Url::parse(raw) {
         Ok(url) => {
-            let mut out = format!(
-                "{}://{}{}",
-                url.scheme(),
-                url.host_str().unwrap_or(""),
+            let path = if url.host_str() == Some("127.0.0.1") && url.path().starts_with("/r/") {
+                "/r/[redacted]"
+            } else if url.host_str() == Some("127.0.0.1") && url.path().starts_with("/offline/") {
+                "/offline/[redacted]"
+            } else if url.host_str() == Some("127.0.0.1") && url.path().starts_with("/quality/") {
+                "/quality/[redacted]"
+            } else {
                 url.path()
-            );
-            if let Some(port) = url.port() {
-                out = format!(
-                    "{}://{}:{}{}",
-                    url.scheme(),
-                    url.host_str().unwrap_or(""),
-                    port,
-                    url.path()
-                );
-            }
-            out
+            };
+            format!("{}{path}", url.origin().ascii_serialization())
         }
-        Err(_) => raw.split('?').next().unwrap_or(raw).to_owned(),
+        Err(_) => String::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn omits_relay_capabilities_and_signed_queries() {
+        assert_eq!(
+            super::safe_url("http://127.0.0.1:123/r/private?u=secret"),
+            "http://127.0.0.1:123/r/[redacted]"
+        );
+        assert_eq!(
+            super::safe_url("https://tv.example/show?token=secret"),
+            "https://tv.example/show"
+        );
     }
 }

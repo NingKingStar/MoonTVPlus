@@ -5,7 +5,7 @@ use std::f32::consts::{PI, TAU};
 
 use nsh_core::{
     canvas::{LineCap, LineJoin},
-    element::{Painter, Rgba},
+    element::Painter,
     geometry::{bounds, point, px, size},
     prelude::*,
 };
@@ -22,6 +22,9 @@ pub enum Icon {
     ChevronLeft,
     ChevronRight,
     ChevronDown,
+    ChevronUp,
+    Sun,
+    Moon,
     Play,
     Pause,
     SkipBack,
@@ -65,6 +68,31 @@ fn circle(p: Painter, x: f32, y: f32, r: f32, fill: bool) -> Painter {
 impl Icon {
     fn draw(self, p: Painter) -> Painter {
         match self {
+            Icon::ChevronUp => line(p, &[4.5, 12.5, 10.0, 7.0, 15.5, 12.5]),
+            Icon::Sun => {
+                let mut p = circle(p, 10.0, 10.0, 3.2, false);
+                for i in 0..8 {
+                    let angle = i as f32 * TAU / 8.0;
+                    let (y, x) = angle.sin_cos();
+                    p = line(
+                        p,
+                        &[
+                            10.0 + x * 5.8,
+                            10.0 + y * 5.8,
+                            10.0 + x * 8.0,
+                            10.0 + y * 8.0,
+                        ],
+                    );
+                }
+                p
+            }
+            Icon::Moon => p
+                .begin_path()
+                .move_to(12.0, 3.0)
+                .quadratic_curve_to(point(px(6.0), px(10.0)), point(px(16.5), px(13.5)))
+                .quadratic_curve_to(point(px(13.0), px(19.0)), point(px(7.0), px(15.5)))
+                .quadratic_curve_to(point(px(0.0), px(9.0)), point(px(12.0), px(3.0)))
+                .stroke(),
             Icon::Home => {
                 let p = line(p, &[3.5, 9.0, 10.0, 3.5, 16.5, 9.0]);
                 let p = line(p, &[5.5, 8.5, 5.5, 16.5, 14.5, 16.5, 14.5, 8.5]);
@@ -255,7 +283,11 @@ impl Icon {
 }
 
 /// A glyph at `size` points, tinted by `tint` (read reactively).
-pub fn icon(name: Icon, size: f32, tint: impl Fn() -> Rgba + 'static) -> AnyElement {
+pub fn icon<C: Into<nsh_core::element::AdaptiveColor>>(
+    name: Icon,
+    size: f32,
+    tint: impl Fn() -> C + 'static,
+) -> AnyElement {
     view()
         .size(px(size))
         .pointer_events(PointerEvents::None)

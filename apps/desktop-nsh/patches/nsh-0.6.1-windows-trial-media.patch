@@ -1,0 +1,315 @@
+diff --git a/crates/nsh-platform-windows/src/input.rs b/crates/nsh-platform-windows/src/input.rs
+index 1b4247f3..32f3e0a2 100644
+--- a/crates/nsh-platform-windows/src/input.rs
++++ b/crates/nsh-platform-windows/src/input.rs
+@@ -1356,6 +1356,7 @@ pub(crate) fn key(surface: &Rc<Surface>, event: KeyEvent) -> bool {
+     let shortcut = surface.shortcuts.borrow().iter().any(|f| f(&event));
+     let handled = shortcut
+         || crate::system::key(surface, &event)
++        || directional_navigation(surface, &event)
+         // The app's bindings come first (a focused view's raw path runs
+         // them itself, once, through the same table).
+         || crate::keymap::key(surface, &event)
+@@ -1397,6 +1398,58 @@ pub(crate) fn keyboard_context_menu_opened(surface: &Surface) -> bool {
+     surface.input.context_key.replace(false)
+ }
+ 
++pub(crate) static MAIN_TV_SURFACE: std::sync::OnceLock<(u64,crate::window::UiThread)> = std::sync::OnceLock::new();
++/// Delivers a TV navigation command within the original NSH surface (no OS key injection).
++pub fn tv_navigation_key(vk:u16) {
++    if !matches!(vk,0x25..=0x28|0x0d) {return;}
++    let Some(&(surface_key,ui))=MAIN_TV_SURFACE.get() else{return;};
++    ui.invoke(move||{
++        let Some(surface)=Surface::by_key(surface_key) else{return;};
++        if !DIRECTIONAL.load(std::sync::atomic::Ordering::Relaxed) || surface.input_root().id()!=ROOT_ID {return;}
++        let event=KeyEvent{vk,down:true,repeat:false,modifiers:Modifiers::default(),scan:0,extended:false,sys:false,translated:false};
++        if vk==0x0d {
++            if crate::keyboard::focused_in(&surface,ROOT_ID).is_some() {
++                crate::keyboard::activate(&surface,&event);
++            }
++        } else {directional_navigation(&surface,&event);}
++    });
++}
++static DIRECTIONAL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++/// Enables directional traversal for the desktop TV surface. Text fields retain editing keys.
++pub fn set_directional_navigation(enabled: bool) {
++    DIRECTIONAL.store(enabled, std::sync::atomic::Ordering::Relaxed);
++}
++fn directional_navigation(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
++    let m=event.modifiers;
++    if !DIRECTIONAL.load(std::sync::atomic::Ordering::Relaxed) || m.ctrl || m.alt || m.shift || m.meta
++        || crate::text_input::focused(surface).is_some() {return false;}
++    let (dx,dy)=match event.vk{0x25=>(-1.,0.),0x26=>(0.,-1.),0x27=>(1.,0.),0x28=>(0.,1.),_=>return false};
++    let mut stops=Vec::new();
++    collect_stops(&crate::navigation::focus_scope(surface),&mut stops);
++    let bounds=|v:&NshView|{
++        let size=v.state().frame.size;
++        (size.width.0>0. && size.height.0>0.).then_some(())?;
++        v.to_root()?.bounds(0.,0.,size.width.0,size.height.0)
++    };
++    let current=crate::keyboard::focused_in(surface,surface.input_root().id());
++    let target=if let Some((x,y,w,h))=current.as_ref().and_then(bounds) {
++        stops.iter().filter_map(|v|{
++            if current.as_ref()==Some(v){return None;}
++            let (a,b,ww,hh)=bounds(v)?;
++            let hx=a+ww/2.-x-w/2.;let hy=b+hh/2.-y-h/2.;
++            let ahead=hx*dx+hy*dy;
++            if ahead<1. {return None;}
++            let (cross,extent)=if dx==0. {(hx.abs(),(ww+w)/2.)}else{(hy.abs(),(hh+h)/2.)};
++            let score=ahead+(cross-extent).max(0.)*4.+cross*0.25;
++            Some((v,score))
++        }).min_by(|a,b|a.1.total_cmp(&b.1)).map(|(v,_)|v)
++    }else{stops.iter().find(|v|bounds(v).is_some())};
++    let Some(target)=target else{return false;};
++    if target.kind()==ViewKind::Input {crate::text_input::tab_to(target);}
++    else{crate::keyboard::focus_control(surface,target);}
++    true
++}
++
+ /// Tab and Shift + Tab move the keyboard focus between the stops, in tree
+ /// order (GTK's focus chain does this on Linux), within the newest modal
+ /// of the window the input is in: the text fields and the focusable custom
+diff --git a/crates/nsh-platform-windows/src/lib.rs b/crates/nsh-platform-windows/src/lib.rs
+index 3d33f2b1..59dcc181 100644
+--- a/crates/nsh-platform-windows/src/lib.rs
++++ b/crates/nsh-platform-windows/src/lib.rs
+@@ -83,6 +83,9 @@ pub use nsh_engine::{
+     App, Bundle, ByteSize, CacheLocation, CacheOptions, CachePolicy, Limits, Root,
+ };
+ pub use windows;
++pub use input::{set_directional_navigation, tv_navigation_key};
++#[cfg(feature = "media")]
++pub use native::video::{set_video_frame_filter, with_video_engine, VideoFrameFilter};
+ 
+ #[cfg(feature = "dev")]
+ pub use crate::app::set_root;
+diff --git a/crates/nsh-platform-windows/src/native.rs b/crates/nsh-platform-windows/src/native.rs
+index 64713263..de0d217c 100644
+--- a/crates/nsh-platform-windows/src/native.rs
++++ b/crates/nsh-platform-windows/src/native.rs
+@@ -43,7 +43,7 @@
+ //! [`MountItem::Component`]: nsh_core::MountItem::Component
+ 
+ #[cfg(feature = "media")]
+-mod video;
++pub(crate) mod video;
+ #[cfg(feature = "webview")]
+ mod web;
+ 
+@@ -569,7 +569,7 @@ pub(crate) fn command(surface: &Rc<Surface>, view: &NshView, command: &Command)
+         .map(Host::item_ref);
+     match (host, command) {
+         #[cfg(feature = "media")]
+-        (Some(HostRef::Video(video)), Command::Seek(seconds)) => video.seek(*seconds),
++        (Some(HostRef::Video(video)), Command::Seek(seconds)) => video.seek(surface, *seconds),
+         #[cfg(feature = "webview")]
+         (Some(HostRef::Web(web)), _) => web.command(command),
+         (Some(HostRef::Component(item)), Command::Native { name, args }) => {
+diff --git a/crates/nsh-platform-windows/src/native/video.rs b/crates/nsh-platform-windows/src/native/video.rs
+index eca1433e..4fd8deb8 100644
+--- a/crates/nsh-platform-windows/src/native/video.rs
++++ b/crates/nsh-platform-windows/src/native/video.rs
+@@ -84,6 +84,55 @@ use crate::{
+     window::UiThread,
+ };
+ 
++#[derive(Clone, Copy)]
++struct ActiveVideo {
++    ui: UiThread,
++    surface: u64,
++    node: NodeId,
++    serial: u64,
++}
++static ACTIVE_VIDEOS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, ActiveVideo>>> =
++    std::sync::LazyLock::new(Default::default);
++
++/// Runs an operation on the owning Windows thread. A replaced source or
++/// disposed surface yields None, never the other episode's engine.
++pub fn with_video_engine(source: &str, f: impl FnOnce(Option<&IMFMediaEngine>) + Send + 'static) {
++    let active = ACTIVE_VIDEOS.lock().unwrap().get(source).copied();
++    let Some(active) = active else { f(None); return; };
++    active.ui.invoke(move || {
++        let engine = Surface::by_key(active.surface).and_then(|surface| {
++            let hosts = surface.native.hosts.try_borrow().ok()?;
++            let super::Host::Video(item) = hosts.get(&active.node)? else { return None; };
++            if item.serial.get() != active.serial { return None; }
++            item.engine.borrow().clone()
++        });
++        f(engine.as_ref());
++    });
++}
++
++/// A source-local filter receives the original frame on the surface thread.
++pub type VideoFrameFilter = Box<dyn FnMut(&ID3D11Texture2D) -> Option<ID3D11Texture2D> + Send>;
++/// Reprocesses the current paused frame, then filters new frames until the source closes.
++pub fn set_video_frame_filter(source: &str, filter: Option<VideoFrameFilter>) {
++    let active = ACTIVE_VIDEOS.lock().unwrap().get(source).copied();
++    let Some(active) = active else { return; };
++    active.ui.invoke(move || {
++        let Some(surface) = Surface::by_key(active.surface) else {return;};
++        let item = {
++            let Ok(hosts) = surface.native.hosts.try_borrow() else {return;};
++            let Some(super::Host::Video(item)) = hosts.get(&active.node) else {return;};
++            item.clone()
++        };
++        if item.serial.get() != active.serial {return;}
++        *item.filter.borrow_mut() = filter;
++        if let Some(frame) = item.frame.borrow_mut().as_mut() {
++            frame.processed = None;
++            if frame.filled && frame.generation==gfx::generation(){item.process(frame);}
++        }
++        surface.invalidate();
++    });
++}
++
+ /// The control bar's height (points).
+ const BAR: f32 = 40.0;
+ /// The play / pause button's width at the bar's left.
+@@ -106,6 +155,7 @@ pub(crate) struct VideoItem {
+     status: Status,
+     /// The props applied (`None` before the first).
+     props: RefCell<Option<VideoProps>>,
++    filter: RefCell<Option<VideoFrameFilter>>,
+     /// The last frame.
+     frame: RefCell<Option<Frame>>,
+     /// The video's size in pixels.
+@@ -133,6 +183,7 @@ struct Status {
+ 
+ /// A frame in a texture shared with Direct2D.
+ struct Frame {
++    processed: Option<(ID3D11Texture2D, ID2D1Bitmap1)>,
+     texture: ID3D11Texture2D,
+     bitmap: ID2D1Bitmap1,
+     size: (u32, u32),
+@@ -153,6 +204,7 @@ impl VideoItem {
+             status: Status::default(),
+             props: RefCell::new(None),
+             frame: RefCell::new(None),
++            filter: RefCell::new(None),
+             natural: Cell::new((0, 0)),
+             pumping: Cell::new(false),
+             want_frame: Cell::new(None),
+@@ -213,6 +265,8 @@ impl VideoItem {
+         base: Option<&AssetBase>,
+     ) {
+         self.close();
++        // Retain the old frame for removal animations, not a different source.
++        *self.frame.borrow_mut() = None;
+         let Some(source) = source else { return };
+         let url = match locate(source, base) {
+             Some(location) => location.url(),
+@@ -245,6 +299,9 @@ impl VideoItem {
+         if matches!(locate(source, base), Some(Location::Path(ref p)) if !p.exists()) {
+             log::warn!(target: "js", "video {source}: no such file");
+         }
++        ACTIVE_VIDEOS.lock().unwrap().insert(source.to_string(), ActiveVideo {
++            ui: surface.ui_thread(), surface: self.key, node: self.id, serial,
++        });
+         *self.engine.borrow_mut() = Some(engine);
+         self.want_frame.set(Some(surface.clock() + FRAME_WAIT));
+     }
+@@ -252,6 +309,8 @@ impl VideoItem {
+     /// Stops the engine and forgets the source (the last frame stays, for
+     /// a removal animation).
+     pub(crate) fn close(&self) {
++        ACTIVE_VIDEOS.lock().unwrap().retain(|_, entry| entry.surface != self.key || entry.node != self.id);
++        self.filter.borrow_mut().take();
+         self.serial.set(self.serial.get() + 1);
+         if let Some(engine) = self.engine.borrow_mut().take() {
+             // SAFETY: calls on a live engine; it is not used afterwards.
+@@ -272,11 +331,17 @@ impl VideoItem {
+         self.progress_at.set(f64::NEG_INFINITY);
+     }
+ 
+-    pub(crate) fn seek(self: &Rc<Self>, seconds: f64) {
++    pub(crate) fn seek(self: &Rc<Self>, surface: &Rc<Surface>, seconds: f64) {
+         let engine = self.engine.borrow().clone();
+         if let Some(engine) = engine {
+             // SAFETY: a call on a live engine.
+-            let _ = unsafe { engine.SetCurrentTime(seconds.max(0.0)) };
++            let result = unsafe { engine.SetCurrentTime(seconds.max(0.0)) };
++            if result.is_ok() && !self.status.playing.get() {
++                // Frame-server seeking needs a consumer even while paused.
++                // Waiting for SEEKED before ticking can leave the seek pending.
++                self.want_frame.set(Some(surface.clock() + FRAME_WAIT));
++                self.pump(surface);
++            }
+         }
+     }
+ 
+@@ -407,7 +472,12 @@ impl VideoItem {
+             (Interface::vtable(&engine).OnVideoStreamTick)(engine.as_raw(), &mut pts) == S_OK
+         };
+         if fresh && self.transfer(&engine) {
+-            self.want_frame.set(None);
++            // A frame from an earlier seek can arrive while a newer
++            // request is pending. Keep the consumer alive until it completes.
++            // SAFETY: a call on the live engine.
++            if !unsafe { engine.IsSeeking().as_bool() } {
++                self.want_frame.set(None);
++            }
+             surface.invalidate();
+         }
+         // SAFETY: calls on a live engine.
+@@ -479,6 +549,7 @@ impl VideoItem {
+         match unsafe { engine.TransferVideoFrame(&frame.texture, None, &rect, Some(&black)) } {
+             Ok(()) => {
+                 frame.filled = true;
++                self.process(frame);
+                 true
+             }
+             Err(err) => {
+@@ -488,6 +559,24 @@ impl VideoItem {
+         }
+     }
+ 
++    fn process(&self, frame: &mut Frame) {
++        let mut filter = self.filter.borrow_mut();
++        let Some(apply)=filter.as_mut() else {return;};
++        let Some(texture)=apply(&frame.texture) else {frame.processed=None;*filter=None;return;};
++        if frame.processed.as_ref().is_some_and(|(previous,_)| previous==&texture){return;}
++        let bitmap=(||{
++            let gfx=gfx::get().ok()?;
++            let surface:IDXGISurface=texture.cast().ok()?;
++            // The filter returns an opaque RGBA8 texture on this device.
++            unsafe {gfx.dc.CreateBitmapFromDxgiSurface(&surface, Some(&D2D1_BITMAP_PROPERTIES1 {
++                pixelFormat: D2D1_PIXEL_FORMAT {format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM, alphaMode:D2D1_ALPHA_MODE_IGNORE},
++                dpiX:96.,dpiY:96.,bitmapOptions:D2D1_BITMAP_OPTIONS_NONE,colorContext: std::mem::ManuallyDrop::new(None),
++            })).ok()}
++        })();
++        frame.processed=bitmap.map(|bitmap|(texture,bitmap));
++        if frame.processed.is_none(){*filter=None;}
++    }
++
+     fn controls(&self) -> bool {
+         self.props.borrow().as_ref().is_some_and(|p| p.controls)
+     }
+@@ -647,7 +736,7 @@ impl Hosted for VideoItem {
+             // bitmap of the context's device.
+             unsafe {
+                 cx.dc.DrawBitmap(
+-                    &frame.bitmap,
++                    frame.processed.as_ref().map_or(&frame.bitmap,|(_,b)|b),
+                     Some(&rect_f(x, y, fw, fh)),
+                     1.0,
+                     D2D1_INTERPOLATION_MODE_LINEAR,
+@@ -935,6 +1024,7 @@ fn make_frame(gfx: &gfx::Gfx, size: (u32, u32), generation: u64) -> Result<Frame
+             }),
+         )?;
+         Ok(Frame {
++            processed: None,
+             texture,
+             bitmap,
+             size,
+diff --git a/crates/nsh-platform-windows/src/surface.rs b/crates/nsh-platform-windows/src/surface.rs
+index ebb4da9a..9fb7dccd 100644
+--- a/crates/nsh-platform-windows/src/surface.rs
++++ b/crates/nsh-platform-windows/src/surface.rs
+@@ -363,6 +363,7 @@ impl Surface {
+             main_unshown: Cell::new(true),
+         });
+         SURFACES.with(|s| s.borrow_mut().insert(key, Rc::downgrade(&surface)));
++        let _ = crate::input::MAIN_TV_SURFACE.set((key,surface.ui_thread()));
+         let weak = Rc::downgrade(&surface);
+         root.set_invalidate(Rc::new(move |view, rect| {
+             if let Some(surface) = weak.upgrade() {

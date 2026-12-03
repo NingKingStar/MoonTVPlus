@@ -10,6 +10,7 @@
 // Prints one JSON line with the bound port and the two source bases.
 
 import { createServer } from 'node:http';
+import { createServer as createSmtpServer } from 'node:net';
 import { createReadStream, existsSync, readFileSync, statSync } from 'node:fs';
 import path from 'node:path';
 
@@ -35,6 +36,7 @@ const MIME = {
   '.ts': 'video/mp2t',
   '.m4s': 'video/iso.segment',
   '.mp4': 'video/mp4',
+  '.jpg': 'image/jpeg',
   '.bin': 'application/octet-stream',
   '.json': 'application/json; charset=utf-8',
 };
@@ -46,7 +48,7 @@ function catalog(base) {
     {
       vod_id: 1001,
       vod_name: '回声档案',
-      vod_pic: `${base}/media/poster.svg`,
+      vod_pic: process.env.MOONTV_LAYOUT_REVIEW === '1' ? `${base}/media/appearance/echo-poster.jpg` : `${base}/media/poster.svg`,
       vod_remarks: '更新至 2 集',
       vod_year: '2026',
       type_name: '科幻',
@@ -62,7 +64,7 @@ function catalog(base) {
     {
       vod_id: 1002,
       vod_name: '暮色电台',
-      vod_pic: `${base}/media/poster.svg`,
+      vod_pic: process.env.MOONTV_LAYOUT_REVIEW === '1' ? `${base}/media/appearance/radio-poster.jpg` : `${base}/media/poster.svg`,
       vod_remarks: '单集',
       vod_year: '2026',
       type_name: '剧情',
@@ -76,7 +78,7 @@ function catalog(base) {
       // Same title, different year: the client must not merge these.
       vod_id: 1003,
       vod_name: '回声档案',
-      vod_pic: `${base}/media/poster.svg`,
+      vod_pic: process.env.MOONTV_LAYOUT_REVIEW === '1' ? `${base}/media/appearance/ship-poster.jpg` : `${base}/media/poster.svg`,
       vod_remarks: '老版',
       vod_year: '2020',
       type_name: '科幻',
@@ -215,9 +217,194 @@ function serveMedia(req, res, url) {
   createReadStream(file).pipe(res);
 }
 
+const deliveries = { email: 0, sendMessage: 0, setWebhook: 0, setMyCommands: 0 };
+const smtp = createSmtpServer(socket => {
+  socket.setEncoding('utf8');
+  socket.write('220 loopback ESMTP\r\n');
+  let buffer = '', readingMessage = false;
+  socket.on('error', () => {});
+  socket.on('data', chunk => {
+    buffer += chunk;
+    while (buffer.includes('\r\n')) {
+      const end = buffer.indexOf('\r\n');
+      const line = buffer.slice(0, end);
+      buffer = buffer.slice(end + 2);
+      if (readingMessage) {
+        if (line !== '.') continue;
+        readingMessage = false;
+        deliveries.email++;
+      } else if (/^EHLO/i.test(line)) {
+        socket.write('250-loopback\r\n250 AUTH PLAIN\r\n'); continue;
+      } else if (/^AUTH PLAIN/i.test(line)) {
+        socket.write('235 accepted\r\n'); continue;
+      } else if (/^DATA$/i.test(line)) {
+        readingMessage = true; socket.write('354 send data\r\n'); continue;
+      } else if (/^QUIT/i.test(line)) { socket.end('221 bye\r\n'); return; }
+      socket.write('250 OK\r\n');
+    }
+  });
+});
+await new Promise(resolve => smtp.listen(0, '127.0.0.1', resolve));
+const resumeHits = [0, 0, 0];
 const server = createServer((req, res) => {
   const selfBase = `http://127.0.0.1:${server.address().port}`;
   const url = new URL(req.url, selfBase);
+  if (url.pathname === '/catalog-layout' && process.env.MOONTV_LAYOUT_REVIEW === '1') {
+    if (req.headers.authorization || req.headers.cookie) return res.writeHead(403).end();
+    const upstream = new URL(url.searchParams.get('url'));
+    const year = upstream.searchParams.get('year') || '';
+    const items = [
+      ['echo','回声档案',2026], ['radio','暮色电台',2026], ['ship','星港夜航',2025], ['road','归途',2025],
+    ].filter(([, , y])=>!/^20[0-9]{2}$/.test(year) || String(y)===year)
+     .map(([id,title,y])=>({id,title,year:y,pic:{normal:selfBase+'/media/appearance/'+id+'-poster.jpg'}}));
+    return json(res,200,{items});
+  }
+  if (url.pathname === '/catalog-unavailable' || url.pathname === '/catalog-backup') {
+    if (req.headers.authorization || req.headers.cookie) return res.writeHead(403).end();
+    if (url.pathname === '/catalog-unavailable') return res.writeHead(503).end();
+    const upstream = new URL(url.searchParams.get('url'));
+    if (upstream.hostname !== 'm.douban.com' || upstream.searchParams.get('start') !== '12')
+      return res.writeHead(400).end();
+    res.setHeader('content-type','application/json');
+    return res.end(JSON.stringify({ items: [{ id:'fixture-catalog', title:'备用渠道作品', year:2025, rating:{value:8.3}, pic:{normal:selfBase+'/fixture.jpg'} }] }));
+  }
+  const rssTerm = url.searchParams.get('term') ?? url.searchParams.get('searchstr') ?? url.searchParams.get('keyword') ?? url.searchParams.get('q');
+  if (rssTerm === '故障回归') return res.writeHead(503).end();
+  if (rssTerm === '本机原创样片' && ['/page/1.xml','/page/2.xml','/RSS/Search','/topics/rss/rss.xml','/'].includes(url.pathname)) {
+    if (req.headers.authorization || req.headers.cookie) return res.writeHead(403).end();
+    res.setHeader('content-type','application/rss+xml');
+    const item = url.pathname === '/page/2.xml' ? '' : '<item><title>本机原创样片</title><link>https://fixture.invalid/sample.torrent</link><guid>fixture-item</guid><enclosure url="https://fixture.invalid/sample.torrent" /></item>';
+    return res.end('<rss><channel><title>隔离片库</title>'+item+'</channel></rss>');
+  }
+  if (url.pathname.startsWith('/without-adapter/api/acg/')) return res.writeHead(404).end();
+  if (/^\/api\/acg\/(acgrip|mikan|dmhy|nyaa)$/.test(url.pathname) && req.method === 'POST') {
+    if (req.headers.authorization !== 'Bearer isolated-acg-adapter' || req.headers.cookie) return res.writeHead(403).end();
+    let body='';
+    req.on('data',part=>body+=part);
+    req.on('end',()=>{
+      let query;
+      try{query=JSON.parse(body);}catch{return res.writeHead(400).end();}
+      if (query.keyword!=='本机原创样片') return res.writeHead(400).end();
+      res.setHeader('content-type','application/json');
+      res.end(JSON.stringify({items:query.page===1?[{title:'本机原创样片',link:selfBase+'/example',torrentUrl:selfBase+'/example.torrent'}]:[]}));
+    });
+    return;
+  }
+  if (url.pathname === '/fixture-delivery') {
+    res.setHeader('content-type','application/json');
+    return res.end(JSON.stringify({ ...deliveries, smtpPort: smtp.address().port }));
+  }
+  if (url.pathname.startsWith('/botfixture-token/')) {
+    const method = url.pathname.split('/').pop();
+    if (!['sendMessage','setWebhook','setMyCommands'].includes(method)) return res.writeHead(404).end();
+    deliveries[method]++;
+    res.setHeader('content-type','application/json');
+    return res.end(JSON.stringify({ok:true, result:method==='sendMessage'?{message_id:1}:true}));
+  }
+  if (url.pathname === '/issuer/.well-known/openid-configuration') {
+    res.setHeader('content-type','application/json');
+    return res.end(JSON.stringify({issuer:selfBase+'/issuer',authorization_endpoint:selfBase+'/authorize',token_endpoint:selfBase+'/token',userinfo_endpoint:selfBase+'/userinfo'}));
+  }
+  if (url.pathname.startsWith('/header-media/')) {
+    if (req.headers['x-fixture-media'] !== 'scoped-only' || req.headers.authorization) {
+      res.writeHead(403).end();
+      return;
+    }
+    if (url.pathname.endsWith('/hits')) return res.end(String(deliveries.mediaHits ?? 0));
+    if (url.pathname.endsWith('index.m3u8')) {
+      res.writeHead(200, { 'Content-Type': 'application/vnd.apple.mpegurl' });
+      res.end('#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\nsegment.ts\n#EXT-X-ENDLIST\n');
+    } else {
+      deliveries.mediaHits = (deliveries.mediaHits ?? 0) + 1;
+      res.writeHead(200, { 'Content-Type': 'video/mp2t', 'Cache-Control':'private, max-age=60' }).end('fixture scoped segment');
+    }
+    return;
+  }
+  if (url.pathname === '/resume/index.m3u8') {
+    const playlist = '#EXTM3U\n#EXT-X-TARGETDURATION:1\n' +
+      resumeHits.map((_, i) => `#EXTINF:1,\n${i}.ts\n`).join('') + '#EXT-X-ENDLIST\n';
+    res.write('#EX');
+    setTimeout(() => res.end(playlist.slice(3)), 30);
+    return;
+  }
+  if (url.pathname === '/resume/hits') {
+    res.end(JSON.stringify(resumeHits));
+    return;
+  }
+  if (/^\/resume\/[012]\.ts$/.test(url.pathname)) {
+    const i = Number(url.pathname.split('/').pop()[0]);
+    resumeHits[i] += 1;
+    setTimeout(() => res.end(Buffer.alloc(1024, 16+i)), i === 1 ? 600 : 0);
+    return;
+  }
+  if (url.pathname.startsWith('/dm/api/v2/')) {
+    const show = { animeId: 1, animeTitle: '回声档案' };
+    const episode = { episodeId: 2, episodeTitle: '第二集' };
+    if (url.pathname.endsWith('/comment/2')) {
+      res.writeHead(200, { 'Content-Type': 'application/xml' });
+      res.end('<i><d p="2.5,1,25,16777215,0,0,x,3">第二幕</d></i>');
+      return;
+    }
+    const values = {
+      '/dm/api/v2/search/anime': { success: true, animes: [show] },
+      '/dm/api/v2/bangumi/1': { success: true, bangumi: { ...show, episodes: [episode] } },
+      '/dm/api/v2/match': { success: true, isMatched: true, matches: [{ ...show, ...episode }] },
+    };
+    const value = values[url.pathname];
+    res.writeHead(value ? 200 : 404, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify(value || {}));
+    return;
+  }
+  if (['/model/v1/responses','/model/v1/messages'].includes(url.pathname)) {
+    let input='';
+    req.on('data',chunk=>input+=chunk);
+    req.on('end',()=>{
+      const p=JSON.parse(input);
+      const responses=url.pathname.endsWith('/responses');
+      if ((responses ? req.headers.authorization !== 'Bearer fixture-only' : req.headers['x-api-key'] !== 'fixture-only') || req.headers.cookie) {
+        return res.writeHead(403).end();
+      }
+      const summary=!p.tools?.length;
+      const previous=JSON.stringify(responses?p.input:p.messages);
+      const replied=previous.includes('隔离摘要') || previous.includes(responses?'function_call_output':'tool_result');
+      const answer=summary?'隔离摘要':replied && !previous.includes('重复回归')?'问片协议已完成':'';
+      const text=responses ? {type:'message',content:[{type:'output_text',text:answer}]} : {type:'text',text:answer};
+      const call=responses ? {type:'function_call',call_id:'fixture-time',name:'get_current_time',arguments:'{}'} :
+        {type:'tool_use',id:'fixture-time',name:'get_current_time',input:{}};
+      res.setHeader('content-type','application/json');
+      res.end(JSON.stringify(responses ? {output:[answer?text:call]} :
+        {content:[answer?text:call],stop_reason:answer?'end_turn':'tool_use'}));
+    });
+    return;
+  }
+  if (url.pathname === '/model/v1/chat/completions') {
+    let body='';
+    req.on('data',chunk=>{body+=chunk;});
+    req.on('end',()=>{
+      const payload=JSON.parse(body);
+      res.writeHead(200,{'Content-Type':'text/event-stream'});
+      const send=(delta,finish_reason=null)=>res.write('data: '+JSON.stringify({choices:[{index:0,delta,finish_reason}]})+'\n\n');
+      if (payload.messages.some(m=>m.role==='tool')) {
+        send({content:'本机'});send({content:'问片完成'});send({},'stop');
+      } else {
+        send({tool_calls:[{index:0,id:'fixture-time-call',type:'function',function:{name:'get_current_time',arguments:'{}'}}]});send({},'tool_calls');
+      }
+      res.end('data: [DONE]\n\n');
+    });
+    return;
+  }
+  if (url.pathname === '/live/guide.xml') {
+    const stamp = (offset) => new Date(Date.now()+offset).toISOString().replace(/[-:T]/g,'').slice(0,14)+' +0000';
+    const program = (a,b,title) => `<programme channel="fixture-tv" start="${stamp(a)}" stop="${stamp(b)}"><title>${title}</title></programme>`;
+    res.writeHead(200, {'Content-Type':'application/xml'});
+    res.end(['<tv>',program(-3600000,3600000,'午间回声'),program(3600000,7200000,'下个节目'),'</tv>',''].join('\n'));
+    return;
+  }
+  if (url.pathname === '/live/channels.m3u') {
+    res.writeHead(200, { 'Content-Type': 'audio/x-mpegurl' });
+    res.end(`#EXTM3U x-tvg-url="${selfBase}/live/guide.xml"\n#EXTINF:-1 tvg-id="fixture-tv" group-title="测试",本地频道\n${selfBase}/media/ts/index.m3u8\n`);
+    return;
+  }
 
   if (url.pathname.startsWith('/media/')) {
     serveMedia(req, res, url);
@@ -312,8 +499,19 @@ const server = createServer((req, res) => {
 
   const ac = url.searchParams.get('ac');
   const list = withPort(catalog(selfBase), selfBase);
+  const classes = [...CATEGORY_CLASSES];
+  if (process.env.MOONTV_LAYOUT_REVIEW === '1') {
+    for (const [type, kind, title, photo] of [
+      [3, '综艺', '沿着山路听见世界：归来的人们与尚未寄出的信', 'road'],
+      [4, '动漫', '星港夜航', 'ship'],
+    ]) {
+      classes.push({type_id:type, type_name:kind, type_pid:0});
+      list.push({...list[0], vod_id:8100+type, vod_name:title, vod_pic:selfBase+'/media/appearance/'+photo+'-poster.jpg',
+        type_id:type, type_name:kind, vod_class:kind});
+    }
+  }
   if (ac === 'list') {
-    json(res, 200, { code: 1, msg: '数据列表', class: CATEGORY_CLASSES });
+    json(res, 200, { code: 1, msg: '数据列表', class: classes });
     return;
   }
   if (ac === 'videolist' && url.searchParams.get('ids')) {

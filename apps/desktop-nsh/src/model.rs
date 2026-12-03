@@ -11,6 +11,8 @@ use serde::{Deserialize, Serialize};
 /// `source + id`, never the title.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Candidate {
+    pub special: bool,
+    pub subtitle_tracks: Vec<Vec<SubtitleSource>>,
     pub source: String,
     pub id: String,
     pub source_name: String,
@@ -27,7 +29,47 @@ pub struct Candidate {
     pub episode_headers: Vec<std::collections::BTreeMap<String, String>>,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct SubtitleSource {
+    pub label: String,
+    pub url: String,
+    pub vtt: bool,
+    pub bitmap: bool,
+    pub styled: bool,
+}
+
 impl Candidate {
+    /// Text payload only, excluding allocator/container overhead.
+    pub fn text_bytes(&self) -> usize {
+        [
+            &self.source,
+            &self.id,
+            &self.source_name,
+            &self.title,
+            &self.year,
+            &self.poster,
+            &self.desc,
+            &self.kind,
+            &self.remarks,
+        ]
+        .into_iter()
+        .chain(&self.episodes)
+        .chain(&self.episode_titles)
+        .map(String::len)
+        .sum::<usize>()
+            + self
+                .subtitle_tracks
+                .iter()
+                .flatten()
+                .map(|t| t.label.len() + t.url.len())
+                .sum::<usize>()
+            + self
+                .episode_headers
+                .iter()
+                .flatten()
+                .map(|(k, v)| k.len() + v.len())
+                .sum::<usize>()
+    }
     pub fn key(&self) -> String {
         format!("{}+{}", self.source, self.id)
     }
@@ -396,6 +438,10 @@ impl ProgressEntry {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Library {
     #[serde(default)]
+    pub special_sources: std::collections::BTreeSet<String>,
+    #[serde(default)]
+    pub favorite_groups: std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
+    #[serde(default)]
     pub favorites: Vec<FavoriteEntry>,
     #[serde(default)]
     pub progress: Vec<ProgressEntry>,
@@ -403,9 +449,98 @@ pub struct Library {
     /// `title\u{1f}year`. Local only: never sent to the instance.
     #[serde(default)]
     pub last_sources: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    pub work_skips: std::collections::BTreeMap<String, WorkSkips>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LibraryList {
+    Favorites,
+    History,
+}
+
+pub type LibrarySelection = std::collections::BTreeMap<String, u64>;
+
+pub(crate) fn merge_library_snapshot<T: PartialEq>(
+    current: &mut Vec<T>,
+    before: &[T],
+    remote: crate::api::LibrarySnapshot<T>,
+    key: impl Fn(&T) -> &str,
+    stamp: impl Fn(&T) -> u64,
+    synced: impl Fn(&T) -> bool,
+) {
+    let (rows, present) = remote;
+    let old: HashMap<_, _> = before.iter().map(|r| (key(r), r)).collect();
+    let mut incoming: HashMap<_, _> = rows.into_iter().map(|r| (key(&r).to_owned(), r)).collect();
+    current.retain_mut(|row| {
+        let id = key(row);
+        let candidate = incoming.remove(id);
+        if old.get(id) != Some(&&*row) {
+            return true;
+        }
+        if let Some(new) = candidate {
+            if stamp(&new) >= stamp(row) {
+                *row = new;
+            }
+            true
+        } else {
+            !synced(row) || present.contains(id)
+        }
+    });
+    current.extend(
+        incoming
+            .into_iter()
+            .filter(|(id, _)| !old.contains_key(id.as_str()))
+            .map(|(_, r)| r),
+    );
+    current.sort_by(|a, b| stamp(b).cmp(&stamp(a)).then_with(|| key(a).cmp(key(b))));
+}
+
+impl LibraryList {
+    pub fn snapshot(self, library: &Library) -> LibrarySelection {
+        match self {
+            Self::Favorites => library
+                .favorites
+                .iter()
+                .map(|e| (e.key.clone(), e.saved_at))
+                .collect(),
+            Self::History => library
+                .progress
+                .iter()
+                .map(|e| (e.key.clone(), e.updated_at))
+                .collect(),
+        }
+    }
+
+    pub fn remove_selected(self, library: &mut Library, selection: &LibrarySelection) {
+        match self {
+            Self::Favorites => {
+                library
+                    .favorites
+                    .retain(|e| selection.get(&e.key) != Some(&e.saved_at));
+                library.prune_favorite_groups();
+            }
+            Self::History => library
+                .progress
+                .retain(|e| selection.get(&e.key) != Some(&e.updated_at)),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WorkSkips {
+    pub intro: Option<f64>,
+    pub outro: Option<f64>,
 }
 
 impl Library {
+    pub fn for_source_scope(mut self, special: bool) -> Self {
+        self.favorites
+            .retain(|e| self.special_sources.contains(&e.source) == special);
+        self.progress
+            .retain(|e| self.special_sources.contains(&e.source) == special);
+        self
+    }
     pub fn favorite(&self, key: &str) -> Option<&FavoriteEntry> {
         self.favorites.iter().find(|f| f.key == key)
     }
@@ -416,8 +551,8 @@ impl Library {
 
     /// Adds or removes `entry`; the answer is whether it is now saved.
     pub fn toggle_favorite(&mut self, entry: FavoriteEntry) -> bool {
-        if let Some(index) = self.favorites.iter().position(|f| f.key == entry.key) {
-            self.favorites.remove(index);
+        if self.is_favorite(&entry.key) {
+            self.remove_favorite(&entry.key);
             false
         } else {
             self.favorites.push(entry);
@@ -429,6 +564,17 @@ impl Library {
 
     pub fn remove_favorite(&mut self, key: &str) {
         self.favorites.retain(|f| f.key != key);
+        for members in self.favorite_groups.values_mut() {
+            members.remove(key);
+        }
+    }
+
+    pub fn prune_favorite_groups(&mut self) {
+        let keys: std::collections::HashSet<_> =
+            self.favorites.iter().map(|f| f.key.as_str()).collect();
+        for members in self.favorite_groups.values_mut() {
+            members.retain(|k| keys.contains(k.as_str()));
+        }
     }
 
     pub fn set_synced(&mut self, key: &str, synced: Option<bool>) {
@@ -484,24 +630,82 @@ impl Library {
     }
 
     pub fn clear_all(&mut self) {
+        self.favorite_groups.clear();
         self.favorites.clear();
         self.progress.clear();
         self.last_sources.clear();
+        self.work_skips.clear();
     }
 }
 
 /// Settings that may persist. Credentials (password, session token) are
 /// deliberately absent.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BufferStrategy {
+    Low,
+    #[default]
+    Medium,
+    High,
+    Ultra,
+}
+impl BufferStrategy {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Low => Self::Medium,
+            Self::Medium => Self::High,
+            Self::High => Self::Ultra,
+            Self::Ultra => Self::Low,
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Low => "省流量",
+            Self::Medium => "标准",
+            Self::High => "高",
+            Self::Ultra => "超高",
+        }
+    }
+    pub fn segments(self) -> usize {
+        match self {
+            Self::Low => 1,
+            Self::Medium => 2,
+            Self::High => 4,
+            Self::Ultra => 8,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     pub instance: String,
     pub demo_active: bool,
     pub auto_next: bool,
+    pub exact_search: bool,
+    pub simplify_search: bool,
+    pub disable_portrait: bool,
+    pub disable_thumbnail: bool,
+    pub disable_episode_names: bool,
+    pub anime4k_scale: u32,
+    pub channels: crate::catalog_channels::Channels,
+    pub buffer_strategy: BufferStrategy,
+    pub precache_next: bool,
+    pub live_speed: bool,
+    pub download_options: crate::offline::Options,
+    pub live_history: Option<bool>,
     pub volume: f32,
     /// Playback speed, one of `PLAYBACK_RATES`; stored per user.
     #[serde(default = "default_playback_rate")]
     pub playback_rate: f32,
+    pub episode_filter: crate::episode_filter::Filter,
+    pub tmdb_backdrop_disabled: bool,
+    pub source_test: crate::source_speed::Options,
+    pub comments: crate::danmaku::Preferences,
+    pub home_order: Vec<String>,
+    pub hidden_home: Vec<String>,
+    pub seek_seconds: u32,
+    pub fast_seek_seconds: u32,
     /// Seconds to skip at the start of every episode; 0 disables the window.
     #[serde(default)]
     pub intro_seconds: f64,
@@ -526,8 +730,28 @@ impl Default for Settings {
             instance: String::new(),
             demo_active: false,
             auto_next: true,
+            exact_search: false,
+            simplify_search: true,
+            disable_portrait: false,
+            disable_thumbnail: false,
+            disable_episode_names: false,
+            anime4k_scale: 0,
+            channels: Default::default(),
+            buffer_strategy: Default::default(),
+            precache_next: false,
+            live_speed: false,
+            download_options: Default::default(),
+            live_history: None,
             volume: 0.8,
             playback_rate: 1.0,
+            episode_filter: Default::default(),
+            tmdb_backdrop_disabled: false,
+            source_test: Default::default(),
+            comments: Default::default(),
+            home_order: vec![],
+            hidden_home: vec![],
+            seek_seconds: 5,
+            fast_seek_seconds: 30,
             intro_seconds: 0.0,
             outro_seconds: 0.0,
             auto_skip_intro: false,
@@ -840,8 +1064,92 @@ pub fn short_hash(value: &str) -> String {
     format!("{hash:08x}")
 }
 
+const HOME_SECTIONS: [(&str, &str); 8] = [
+    ("movie", "热门电影"),
+    ("continue", "继续观看"),
+    ("short", "热播短剧"),
+    ("anime", "新番放送"),
+    ("tv", "热门剧集"),
+    ("show", "热门综艺"),
+    ("upcoming", "即将上映"),
+    ("favorites", "我的收藏"),
+];
+
+pub fn ordered_home_sections(settings: &Settings) -> Vec<(&'static str, &'static str)> {
+    let mut result = Vec::new();
+    for id in &settings.home_order {
+        if let Some(&entry) = HOME_SECTIONS.iter().find(|entry| entry.0 == id)
+            && !result.contains(&entry)
+        {
+            result.push(entry);
+        }
+    }
+    for entry in HOME_SECTIONS {
+        if !result.contains(&entry) {
+            result.push(entry);
+        }
+    }
+    result
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn library_snapshot_respects_local_writes_missing_remote_rows_and_unknown_formats() {
+        use super::*;
+        let saved = |key: &str, at: u64| FavoriteEntry {
+            key: key.into(),
+            saved_at: at,
+            synced: Some(true),
+            ..Default::default()
+        };
+        let before = vec![
+            saved("removed", 1),
+            saved("legacy", 1),
+            saved("concurrent", 1),
+            saved("local_delete", 1),
+            saved("updated", 1),
+        ];
+        let mut current = before.clone();
+        current.retain(|r| r.key != "local_delete");
+        current[2].saved_at = 3;
+        current.push(FavoriteEntry {
+            key: "offline".into(),
+            ..Default::default()
+        });
+        let incoming = vec![
+            saved("concurrent", 2),
+            saved("local_delete", 4),
+            saved("updated", 5),
+            saved("inserted", 1),
+        ];
+        let keys = incoming
+            .iter()
+            .map(|r| r.key.clone())
+            .chain(["legacy".to_string()])
+            .collect();
+        merge_library_snapshot(
+            &mut current,
+            &before,
+            (incoming, keys),
+            |r| &r.key,
+            |r| r.saved_at,
+            |r| r.synced == Some(true),
+        );
+        assert_eq!(
+            current
+                .iter()
+                .map(|r| (r.key.as_str(), r.saved_at))
+                .collect::<Vec<_>>(),
+            [
+                ("updated", 5),
+                ("concurrent", 3),
+                ("inserted", 1),
+                ("legacy", 1),
+                ("offline", 0)
+            ]
+        );
+    }
     use super::*;
 
     fn candidate(title: &str, year: &str, source: &str, id: &str) -> Candidate {
@@ -1041,6 +1349,7 @@ mod tests {
         let old = r#"{"instance":"http://127.0.0.1:1/","demo_active":false,"auto_next":true,"volume":0.4,"last_username":"u","show_spoilers":false,"discover":{}}"#;
         let settings: Settings = serde_json::from_str(old).expect("old settings");
         assert_eq!(settings.volume, 0.4);
+        assert_eq!((settings.seek_seconds, settings.fast_seek_seconds), (5, 30));
         assert_eq!(settings.playback_rate, 1.0);
         assert_eq!(settings.intro_seconds, 0.0);
         assert_eq!(settings.outro_seconds, 0.0);
@@ -1053,6 +1362,25 @@ mod tests {
         assert_eq!(format_time(75.4), "01:15");
         assert_eq!(format_time(3725.0), "1:02:05");
         assert_eq!(format_time(-1.0), "--:--");
+    }
+
+    #[test]
+    fn deleting_a_selection_keeps_newer_and_unselected_history() {
+        let mut library = Library::default();
+        for key in ["a+1", "b+1", "c+1"] {
+            library.progress.push(ProgressEntry {
+                key: key.into(),
+                updated_at: 1,
+                ..Default::default()
+            });
+        }
+        let mut selection = LibraryList::History.snapshot(&library);
+        selection.remove("c+1");
+        library.progress[1].updated_at = 2;
+        LibraryList::History.remove_selected(&mut library, &selection);
+        assert_eq!(library.progress.len(), 2);
+        assert_eq!(library.progress[0].key, "b+1");
+        assert_eq!(library.progress[1].key, "c+1");
     }
 
     #[test]
