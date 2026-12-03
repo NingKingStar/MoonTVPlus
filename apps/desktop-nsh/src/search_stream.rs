@@ -155,6 +155,9 @@ pub enum Event {
 /// skipped rather than failing the whole stream.
 pub fn parse_event(base: &str, payload: &str) -> Option<Event> {
     let value: Value = serde_json::from_str(payload).ok()?;
+    if !crate::visual_preview::visible_source(base, &string(&value, "source")) {
+        return None;
+    }
     match value["type"].as_str()? {
         "start" => Some(Event::Start {
             total_sources: value["totalSources"].as_u64().unwrap_or(0) as usize,

@@ -534,6 +534,15 @@ pub struct WorkSkips {
 }
 
 impl Library {
+    /// Filter the displayed copy while leaving stored records intact.
+    pub fn visible_for_base(mut self, base: &str) -> Self {
+        self.favorites
+            .retain(|entry| crate::visual_preview::visible_source(base, &entry.source));
+        self.progress
+            .retain(|entry| crate::visual_preview::visible_source(base, &entry.source));
+        self
+    }
+
     pub fn for_source_scope(mut self, special: bool) -> Self {
         self.favorites
             .retain(|e| self.special_sources.contains(&e.source) == special);

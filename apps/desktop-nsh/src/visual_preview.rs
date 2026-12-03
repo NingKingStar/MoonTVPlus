@@ -9,6 +9,7 @@ enum Mode {
     Baseline,
     Preview,
     Trial,
+    Official,
 }
 
 struct Options {
@@ -18,13 +19,20 @@ struct Options {
 }
 
 static OPTIONS: LazyLock<Options> = LazyLock::new(|| {
+    if official() {
+        return Options {
+            mode: Mode::Official,
+            no_art: true,
+            no_motion: false,
+        };
+    }
     let portable_preview = std::env::current_exe().ok().is_some_and(|exe| {
         exe.file_stem()
             .is_some_and(|name| name == "moontv-visual-preview")
     });
     let portable_trial = std::env::current_exe().ok().is_some_and(|exe| {
         exe.file_stem()
-            .is_some_and(|name| name == "moontv-appearance-trial" || name == "moontvplus")
+            .is_some_and(|name| name == "moontv-appearance-trial")
     });
     let mut mode = if portable_trial {
         Mode::Trial
@@ -62,7 +70,7 @@ pub fn isolated() -> bool {
 pub fn data_dir() -> PathBuf {
     std::env::var_os("LOCALAPPDATA")
         .map_or_else(std::env::temp_dir, PathBuf::from)
-        .join(if trial() {
+        .join(if modern_shell() {
             "MoonTVPlus-AppearanceTrial"
         } else {
             "MoonTVPlus-VisualPreview"
@@ -70,11 +78,11 @@ pub fn data_dir() -> PathBuf {
 }
 
 pub fn background() -> bool {
-    isolated() && std::env::args_os().any(|arg| arg == "--visual-background")
+    !official() && isolated() && std::env::args_os().any(|arg| arg == "--visual-background")
 }
 
 pub(crate) fn styled() -> bool {
-    if trial() {
+    if modern_shell() {
         return true;
     }
     enabled()
@@ -85,11 +93,23 @@ pub(crate) fn styled() -> bool {
 }
 
 pub(crate) fn enabled() -> bool {
-    matches!(OPTIONS.mode, Mode::Preview | Mode::Trial)
+    matches!(OPTIONS.mode, Mode::Preview | Mode::Trial | Mode::Official)
 }
 
 pub fn trial() -> bool {
     OPTIONS.mode == Mode::Trial
+}
+
+pub fn modern_shell() -> bool {
+    trial() || official()
+}
+
+pub const fn official() -> bool {
+    option_env!("MOONTV_OFFICIAL_RELEASE").is_some()
+}
+
+pub(crate) fn visible_source(base: &str, source: &str) -> bool {
+    !official() || !crate::state::public_catalog_base(base) || source != "moontv-original-qa"
 }
 
 pub(crate) fn motion_enabled() -> bool {

@@ -242,7 +242,11 @@ pub fn connect_page() -> AnyElement {
                             .text_color(text_color()),
                     )
                     .child(
-                        text("连接你的 MoonTVPlus 实例，或先用受控演示片源体验原生播放。界面、播放与记录都在这台电脑上，不依赖网页主界面。".to_owned())
+                        text(if crate::visual_preview::official() {
+                            "使用 MoonTVPlus 实例账号登录，在桌面搜索并播放授权片源。"
+                        } else {
+                            "连接你的 MoonTVPlus 实例，或先用受控演示片源体验原生播放。界面、播放与记录都在这台电脑上，不依赖网页主界面。"
+                        }.to_owned())
                             .text_size(px(13.0))
                             .text_color(muted())
                             .line_height(nsh_core::LineHeight::Multiple(1.65))
@@ -263,6 +267,9 @@ pub fn connect_page() -> AnyElement {
                     )
             }))
             .child(dynamic(|| {
+                if crate::visual_preview::official() {
+                    return view().max_w(px(760.0)).child(connect_card()).into_element();
+                }
                 if window().width.0 >= 1000.0 {
                     view()
                         .flex_row()
@@ -279,7 +286,7 @@ pub fn connect_page() -> AnyElement {
                         )
                         .child(
                             view()
-                                .w(px(if crate::visual_preview::trial() { 340.0 } else { 320.0 }))
+                                .w(px(if crate::visual_preview::modern_shell() { 340.0 } else { 320.0 }))
                                 .flex_shrink_0()
                                 .child(demo_card()),
                         )
@@ -445,7 +452,7 @@ fn connect_card() -> AnyElement {
 fn demo_card() -> AnyElement {
     view()
         .w_full()
-        .min_w(px(if crate::visual_preview::trial() {
+        .min_w(px(if crate::visual_preview::modern_shell() {
             0.0
         } else {
             360.0
@@ -453,12 +460,12 @@ fn demo_card() -> AnyElement {
         .p(px(20.0))
         .rounded(px(RADIUS_CARD))
         .bg_linear_to_br()
-        .gradient_from(if crate::visual_preview::trial() {
+        .gradient_from(if crate::visual_preview::modern_shell() {
             surface()
         } else {
             rgb(0x1a1a17).into()
         })
-        .gradient_to(if crate::visual_preview::trial() {
+        .gradient_to(if crate::visual_preview::modern_shell() {
             raised()
         } else {
             rgb(0x11161d).into()
@@ -706,7 +713,7 @@ fn connect_form() -> AnyElement {
                 .child(button_enabled(
                     "连接并登录",
                     Btn::Primary,
-                    move || crate::visual_preview::trial() && session.get().connecting,
+                    move || crate::visual_preview::modern_shell() && session.get().connecting,
                     login,
                 ))
                 .flex_wrap()
@@ -813,7 +820,7 @@ pub fn home_page() -> AnyElement {
     let demo_mode = session.get().demo();
     let connected = session.get().can_browse();
     let preview = crate::visual_preview::styled();
-    let trial = crate::visual_preview::trial();
+    let trial = crate::visual_preview::modern_shell();
     if !demo_mode && !connected {
         return page_scroll(not_connected_home());
     }
@@ -821,6 +828,12 @@ pub fn home_page() -> AnyElement {
         return page_scroll(
             view()
                 .gap(px(20.))
+                .children(crate::visual_preview::official().then(|| empty_state(
+                    Icon::Search,
+                    "登录后查看授权片源",
+                    "未登录时仅显示实例已公开的目录。公开目录没有你要找的作品时，可登录后继续搜索。",
+                    Some(button("登录 MoonTVPlus", Btn::Primary, state::open_guest_login)),
+                )))
                 .child(catalog_pages::home_focus())
                 .child(catalog_pages::poster_library()),
         );
@@ -1227,8 +1240,8 @@ fn not_connected_home() -> AnyElement {
                 .p(px(26.0))
                 .rounded(px(RADIUS_CARD))
                 .bg_linear_to_br()
-                .gradient_from(if crate::visual_preview::trial() { surface() } else { rgb(0x171b21).into() })
-                .gradient_to(if crate::visual_preview::trial() { bg() } else { rgb(0x0e1218).into() })
+                .gradient_from(if crate::visual_preview::modern_shell() { surface() } else { rgb(0x171b21).into() })
+                .gradient_to(if crate::visual_preview::modern_shell() { bg() } else { rgb(0x0e1218).into() })
                 .border_1()
                 .border_color(border())
                 .gap(px(14.0))
@@ -1897,7 +1910,10 @@ fn special_search() -> AnyElement {
     view()
         .gap(px(8.0))
         .child(dynamic(|| {
-            let lib = state::library().get().for_source_scope(true);
+            let lib = state::library()
+                .get()
+                .visible_for_base(&state::session().get().base)
+                .for_source_scope(true);
             view()
                 .gap(px(6.))
                 .children((!lib.favorites.is_empty()).then(|| {
@@ -2414,6 +2430,20 @@ pub fn search_page() -> AnyElement {
             LoadPhase::Idle => search_idle(demo_mode),
             LoadPhase::Loading => search_loading(&state_),
             LoadPhase::Error if state_.discovery_item.is_some() => view().into_element(),
+            LoadPhase::Error
+                if crate::visual_preview::official() && state::session().get().guest() =>
+            {
+                empty_state(
+                    Icon::Alert,
+                    "公开目录暂不可用",
+                    "登录后可搜索账号有权访问的片源，并自动继续这次搜索。",
+                    Some(button(
+                        "登录并继续搜索",
+                        Btn::Primary,
+                        state::open_guest_login,
+                    )),
+                )
+            }
             LoadPhase::Error => view()
                 .gap(px(14.0))
                 .child(empty_state(
@@ -2429,6 +2459,18 @@ pub fn search_page() -> AnyElement {
                 .into_element(),
             LoadPhase::Ready => {
                 if state_.works.is_empty() {
+                    if crate::visual_preview::official() && state::session().get().guest() {
+                        return empty_state(
+                            Icon::Search,
+                            "公开目录中没有匹配的作品",
+                            "登录后搜索账号有权访问的片源，并自动继续这次搜索。",
+                            Some(button(
+                                "登录并继续搜索",
+                                Btn::Primary,
+                                state::open_guest_login,
+                            )),
+                        );
+                    }
                     view()
                         .gap(px(14.0))
                         .child(empty_state(
@@ -3123,7 +3165,7 @@ fn skeleton_card() -> AnyElement {
 pub fn discover_page() -> AnyElement {
     let session = state::session();
     let demo_mode = session.get().demo();
-    if crate::visual_preview::trial() {
+    if crate::visual_preview::modern_shell() {
         return page_scroll(
             view()
                 .gap(px(18.0))
@@ -3857,7 +3899,7 @@ fn discover_body(demo_mode: bool) -> AnyElement {
 }
 
 fn discover_grid(items: Vec<Item>) -> AnyElement {
-    let trial = crate::visual_preview::trial();
+    let trial = crate::visual_preview::modern_shell();
     let count = if trial {
         columns(196.0, 5)
     } else {
@@ -3874,7 +3916,7 @@ fn discover_grid(items: Vec<Item>) -> AnyElement {
 }
 
 fn discover_card(item: &Item) -> AnyElement {
-    let trial = crate::visual_preview::trial();
+    let trial = crate::visual_preview::modern_shell();
     let work = Work {
         title: item.title.clone(),
         year: item.year.clone(),
@@ -4181,7 +4223,7 @@ fn detail_body() -> AnyElement {
     let loading = detail.get().phase == LoadPhase::Loading;
     let demo_mode = session.get().demo();
     let preview = crate::visual_preview::styled();
-    let trial = crate::visual_preview::trial();
+    let trial = crate::visual_preview::modern_shell();
     let has_banner =
         trial && demo_mode && !crate::visual_preview::art(&work.title, true).is_empty();
     let selection_panel = if trial {
@@ -4421,32 +4463,34 @@ fn detail_body() -> AnyElement {
                     .flex_wrap()
                     .gap(px(18.0))
                     .items_start()
-                    .children((preview && !crate::visual_preview::trial()).then(|| {
-                        let backdrop = crate::visual_preview::art(&work.title, true);
-                        view()
-                            .absolute()
-                            .top(px(0.0))
-                            .left(px(0.0))
-                            .right(px(0.0))
-                            .h(px(260.0))
-                            .overflow_hidden()
-                            .rounded(px(10.0))
-                            .pointer_events(PointerEvents::None)
-                            .children((!backdrop.is_empty()).then(|| {
-                                image(backdrop)
-                                    .size_full()
-                                    .object_fit(ResizeMode::Cover)
-                                    .opacity(0.26)
-                            }))
-                            .child(
-                                view()
-                                    .absolute()
-                                    .size_full()
-                                    .bg_linear_to_b()
-                                    .gradient_from(alpha(0x101116, 0.35))
-                                    .gradient_to(preview_bg()),
-                            )
-                    }))
+                    .children(
+                        (preview && !crate::visual_preview::modern_shell()).then(|| {
+                            let backdrop = crate::visual_preview::art(&work.title, true);
+                            view()
+                                .absolute()
+                                .top(px(0.0))
+                                .left(px(0.0))
+                                .right(px(0.0))
+                                .h(px(260.0))
+                                .overflow_hidden()
+                                .rounded(px(10.0))
+                                .pointer_events(PointerEvents::None)
+                                .children((!backdrop.is_empty()).then(|| {
+                                    image(backdrop)
+                                        .size_full()
+                                        .object_fit(ResizeMode::Cover)
+                                        .opacity(0.26)
+                                }))
+                                .child(
+                                    view()
+                                        .absolute()
+                                        .size_full()
+                                        .bg_linear_to_b()
+                                        .gradient_from(alpha(0x101116, 0.35))
+                                        .gradient_to(preview_bg()),
+                                )
+                        }),
+                    )
                     .child(
                         view()
                             .w(move || {
@@ -4577,7 +4621,8 @@ fn detail_body() -> AnyElement {
                                                 Btn::Primary
                                             },
                                             move || {
-                                                crate::visual_preview::trial() && episode_count == 0
+                                                crate::visual_preview::modern_shell()
+                                                    && episode_count == 0
                                             },
                                             move || {
                                                 if episode_count > 0 {
@@ -4721,7 +4766,7 @@ fn episode_grid(
     let candidate = candidate.clone();
     let progress = progress.cloned();
     let preview = crate::visual_preview::styled();
-    let trial = crate::visual_preview::trial();
+    let trial = crate::visual_preview::modern_shell();
     dynamic(move || {
         let rules = state::settings().get().episode_filter;
         let show = rules.matcher();
@@ -5158,7 +5203,10 @@ pub fn favorites_page() -> AnyElement {
     let chosen_group = signal(String::new());
     let query = signal(String::new());
     let entries = computed(move || {
-        let lib = library.get().for_source_scope(false);
+        let lib = library
+            .get()
+            .visible_for_base(&state::session().get().base)
+            .for_source_scope(false);
         let mut entries = lib.favorites;
         if let Some(group) = lib.favorite_groups.get(&chosen_group.get()) {
             entries.retain(|e| group.contains(&e.key));
@@ -5201,7 +5249,10 @@ pub fn favorites_page() -> AnyElement {
     });
     let list =
         dynamic(move || {
-            let lib = library.get().for_source_scope(false);
+            let lib = library
+                .get()
+                .visible_for_base(&state::session().get().base)
+                .for_source_scope(false);
             if lib.favorites.is_empty() {
                 return empty_state(
                     Icon::Bookmark,
@@ -5353,7 +5404,7 @@ pub fn history_page() -> AnyElement {
     let session = state::session();
     let manager = ListManager::new(crate::model::LibraryList::History);
     let demo_mode = session.get().demo();
-    let trial = crate::visual_preview::trial();
+    let trial = crate::visual_preview::modern_shell();
     let age = signal(0usize);
     let time = nsh_core::time::unix_ms() as u64;
     let records = computed(move || {
@@ -5365,6 +5416,7 @@ pub fn history_page() -> AnyElement {
         };
         library
             .get()
+            .visible_for_base(&state::session().get().base)
             .for_source_scope(false)
             .progress
             .into_iter()
@@ -5452,7 +5504,7 @@ fn history_row(entry: &ProgressEntry, demo_mode: bool, manager: ListManager) -> 
     let work = work_from_progress(entry);
     let resume = entry.clone();
     let open = entry.clone();
-    let trial = crate::visual_preview::trial();
+    let trial = crate::visual_preview::modern_shell();
     view()
         .p(px(12.0))
         .rounded(px(RADIUS_CARD))
@@ -5584,7 +5636,7 @@ fn settings_body(active_tab: Signal<usize>) -> AnyElement {
     let session = state::session();
     let library = state::library();
     let demo_mode = session.get().demo();
-    if crate::visual_preview::trial() {
+    if crate::visual_preview::modern_shell() {
         let tab_now = active_tab.get();
         let nav_bg = rail_panel();
         let tabs: [(usize, &'static str); 5] = [
@@ -6068,7 +6120,7 @@ fn connection_section() -> AnyElement {
                     .flex_row()
                     .flex_wrap()
                     .gap(px(8.0))
-                    .child(button(
+                    .children((!crate::visual_preview::official()).then(|| button(
                         if demo_mode { "退出演示".to_owned() } else { "进入演示模式".to_owned() },
                         Btn::Secondary,
                         move || {
@@ -6078,7 +6130,7 @@ fn connection_section() -> AnyElement {
                                 state::enter_demo();
                             }
                         },
-                    ))
+                    )))
                     .children((connected && crate::api::sync_supported() && crate::api_transport::token_metadata(&state::session().get_untracked().token).is_some_and(|v|matches!(v["role"].as_str(),Some("owner"|"admin")))).then(||button("实例管理",Btn::Secondary,||state::go(Route::Admin))))
                     .children((connected && crate::api::sync_supported()).then(|| button("账号安全与通知", Btn::Secondary, || state::go(Route::Account))))
                     .children((connected && session.get().server_downloads).then(|| button("实例下载",Btn::Secondary,||state::go(Route::Downloads))))
@@ -6410,7 +6462,7 @@ fn data_section() -> AnyElement {
     let cache = signal(state::detail_cache_usage());
     panel(
         "本机数据",
-        "收藏、历史与进度按实例和账号分资料保存；演示资料单独一份。",
+        "收藏、历史与进度按实例和账号分资料保存。",
         view()
             .gap(px(11.0))
             .child(button("本机下载与离线播放",Btn::Secondary,||state::go(Route::Offline)))

@@ -22,7 +22,9 @@ fn data_dir() -> Option<PathBuf> {
 
 fn main() -> impl std::process::Termination {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
-    moontv_native::media_server::start();
+    if !moontv_native::visual_preview::official() {
+        moontv_native::media_server::start();
+    }
     moontv_native::relay::start();
     nsh_platform_windows::run_app(
         nsh_platform_windows::AppSource::Rust(
@@ -31,7 +33,7 @@ fn main() -> impl std::process::Termination {
         nsh_platform_windows::AppOptions {
             title: "MoonTVPlus".to_owned(),
             notifications: true,
-            app_id: if moontv_native::visual_preview::trial() {
+            app_id: if moontv_native::visual_preview::modern_shell() {
                 "org.moontvplus.desktop-nsh.appearance-trial"
             } else if moontv_native::visual_preview::isolated() {
                 "org.moontvplus.desktop-nsh.visual-preview"

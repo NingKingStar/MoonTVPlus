@@ -84,7 +84,10 @@ pub fn connected_page() -> AnyElement {
         }
         sections.push(match id {
             "continue" => dynamic(|| {
-                let lib = state::library().get().for_source_scope(false);
+                let lib = state::library()
+                    .get()
+                    .visible_for_base(&state::session().get().base)
+                    .for_source_scope(false);
                 let entries = lib.continue_watching();
                 if entries.is_empty() {
                     view().into_element()
@@ -93,7 +96,10 @@ pub fn connected_page() -> AnyElement {
                 }
             }),
             "favorites" => dynamic(|| {
-                let lib = state::library().get().for_source_scope(false);
+                let lib = state::library()
+                    .get()
+                    .visible_for_base(&state::session().get().base)
+                    .for_source_scope(false);
                 if lib.favorites.is_empty() {
                     return view().into_element();
                 }

@@ -36,7 +36,7 @@ pub fn button_enabled(
 ) -> AnyElement {
     let label = label.into();
     let preview = crate::visual_preview::styled();
-    let preview_action = if crate::visual_preview::trial() {
+    let preview_action = if crate::visual_preview::modern_shell() {
         action()
     } else {
         preview_accent()
@@ -44,7 +44,7 @@ pub fn button_enabled(
     let (bg, fg, border) = match kind {
         Btn::Primary if preview => (
             preview_action,
-            if crate::visual_preview::trial() {
+            if crate::visual_preview::modern_shell() {
                 on_accent()
             } else {
                 rgb(0x181221).into()
@@ -88,7 +88,9 @@ pub fn button_enabled(
         .self_start()
         .hover(move |s| {
             s.bg(match kind {
-                Btn::Primary if preview && !crate::visual_preview::trial() => rgb(0xdacdff).into(),
+                Btn::Primary if preview && !crate::visual_preview::modern_shell() => {
+                    rgb(0xdacdff).into()
+                }
                 Btn::Secondary | Btn::Ghost if preview => preview_hover(),
                 Btn::Primary => accent_bright(),
                 Btn::Secondary | Btn::Ghost => hover(),
@@ -173,7 +175,7 @@ pub fn demo_chip() -> AnyElement {
 /// A title card stands in for a poster: typography and geometry, not a
 /// fabricated photograph. A real poster URL, when the API has one, covers it.
 pub fn poster(work: &Work, compact: bool) -> AnyElement {
-    if crate::visual_preview::trial() || crate::visual_preview::styled() {
+    if crate::visual_preview::modern_shell() || crate::visual_preview::styled() {
         return preview_art(work, false);
     }
     let (top, bottom, ink) = poster_colors(&work.title);
@@ -294,7 +296,7 @@ pub fn poster(work: &Work, compact: bool) -> AnyElement {
 }
 
 pub fn preview_art(work: &Work, landscape: bool) -> AnyElement {
-    let trial = crate::visual_preview::trial();
+    let trial = crate::visual_preview::modern_shell();
     let demo_art = if !trial || state::session().get_untracked().demo() {
         crate::visual_preview::art(&work.title, landscape)
     } else {
@@ -439,7 +441,7 @@ pub fn preview_art(work: &Work, landscape: bool) -> AnyElement {
 
 pub fn work_card(work: &Work, progress: Option<f32>) -> AnyElement {
     let work_for_press = work.clone();
-    let trial = crate::visual_preview::trial();
+    let trial = crate::visual_preview::modern_shell();
     let sources = work.candidates.len();
     let source_label = work
         .candidates
@@ -532,7 +534,7 @@ pub fn progress_bar(percent: f32, height: f32) -> AnyElement {
         .w_full()
         .h(px(height))
         .rounded_full()
-        .bg(if crate::visual_preview::trial() {
+        .bg(if crate::visual_preview::modern_shell() {
             line()
         } else {
             alpha(0xffffff, 0.10)
@@ -646,7 +648,7 @@ pub fn empty_state(
 ) -> AnyElement {
     let title = title.into();
     let body = body.into();
-    let trial = crate::visual_preview::trial();
+    let trial = crate::visual_preview::modern_shell();
     view()
         .w_full()
         .py(px(if trial { 52.0 } else { 30.0 }))

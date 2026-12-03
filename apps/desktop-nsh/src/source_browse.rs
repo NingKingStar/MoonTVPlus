@@ -206,7 +206,11 @@ pub fn parse_page(base: &str, value: &Value) -> Result<Page, String> {
         .filter_map(|item| {
             let id = text(item, "id");
             let title = text(item, "title");
-            if id.is_empty() || title.trim().is_empty() {
+            let source = text(item, "source");
+            if id.is_empty()
+                || title.trim().is_empty()
+                || !crate::visual_preview::visible_source(base, &source)
+            {
                 return None;
             }
             Some(Item {
@@ -223,7 +227,7 @@ pub fn parse_page(base: &str, value: &Value) -> Result<Page, String> {
                 },
                 episodes: string_list(item, "episodes"),
                 episode_titles: string_list(item, "episodes_titles"),
-                source: text(item, "source"),
+                source,
                 source_name: text(item, "source_name"),
                 desc: text(item, "desc"),
                 type_name: text(item, "type_name"),

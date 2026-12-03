@@ -997,6 +997,33 @@ pub fn route() -> Route {
     nav().get().route
 }
 
+fn clear_legacy_demo_startup(stored: &mut Settings, official: bool) -> bool {
+    if official && stored.demo_active {
+        stored.demo_active = false;
+        return true;
+    }
+    false
+}
+
+#[cfg(test)]
+#[test]
+fn official_upgrade_only_clears_legacy_demo_startup() {
+    let mut settings = Settings {
+        instance: "https://self-hosted.example/".to_owned(),
+        last_username: "viewer-fixture".to_owned(),
+        demo_active: true,
+        volume: 0.37,
+        ..Settings::default()
+    };
+    let mut expected = serde_json::to_value(&settings).unwrap();
+    assert!(!clear_legacy_demo_startup(&mut settings, false));
+    assert_eq!(serde_json::to_value(&settings).unwrap(), expected);
+    assert!(clear_legacy_demo_startup(&mut settings, true));
+    expected["demo_active"] = serde_json::Value::Bool(false);
+    assert_eq!(serde_json::to_value(&settings).unwrap(), expected);
+    assert!(!clear_legacy_demo_startup(&mut settings, true));
+}
+
 /// Loads persisted settings and library once and chooses the first screen.
 pub fn bootstrap() {
     if global::<Booted>().get().0 {
@@ -1004,6 +1031,9 @@ pub fn bootstrap() {
     }
     global::<Booted>().set(Booted(true));
     let mut stored = load_settings();
+    if clear_legacy_demo_startup(&mut stored, crate::visual_preview::official()) {
+        save_settings(&stored);
+    }
     migrate_official_tunnel(&mut stored);
     let trial_first_launch = crate::visual_preview::trial()
         && Storage::get_item("moontv.nsh.appearance-trial.started").is_none();
@@ -1011,7 +1041,10 @@ pub fn bootstrap() {
         let _ = Storage::set_item("moontv.nsh.appearance-trial.started", "1");
         stored.demo_active = true;
         save_settings(&stored);
-    } else if crate::visual_preview::isolated() && !crate::visual_preview::trial() {
+    } else if !crate::visual_preview::official()
+        && crate::visual_preview::isolated()
+        && !crate::visual_preview::trial()
+    {
         stored.demo_active = true;
     }
     settings().set(stored.clone());
@@ -1072,6 +1105,12 @@ pub fn bootstrap() {
             stack: Vec::new(),
         });
     }
+    let boot_mode = match state.mode {
+        Mode::None => "connect",
+        Mode::Demo => "demo",
+        Mode::Guest => "guest",
+        Mode::Real => "real",
+    };
     session().set(state);
     if !stored.demo_active && !stored.instance.is_empty() {
         restore_session();
@@ -1079,7 +1118,7 @@ pub fn bootstrap() {
     logbook::event(
         "boot",
         serde_json::json!({
-            "mode": if stored.demo_active { "demo" } else { "real" },
+            "mode": boot_mode,
             "instance": logbook::safe_url(&stored.instance),
             "has_saved_instance": !stored.instance.is_empty(),
         }),
@@ -1343,6 +1382,9 @@ fn end_account_context(revoke: bool) {
     }
 }
 pub fn enter_demo() {
+    if crate::visual_preview::official() {
+        return;
+    }
     if session().get_untracked().connected() {
         end_account_context(true);
     }
@@ -1421,6 +1463,13 @@ pub fn begin_real_session(
     tv_mode: bool,
     chat: crate::ai_chat::Access,
 ) {
+    let previous = session().get_untracked();
+    let resume_query = (previous.guest()
+        && previous.base.trim_end_matches('/') == base.trim_end_matches('/')
+        && nav().get_untracked().route == Route::Search
+        && guest_login().get_untracked().open)
+        .then(|| search_state().get_untracked().query)
+        .filter(|query| !query.is_empty());
     reset_account_views();
     let profile = profile_for(&base, &username);
     let mut state = session().get();
@@ -1450,7 +1499,11 @@ pub fn begin_real_session(
     connect_draft().update(|draft| draft.password.clear());
     let mut stored = settings().get();
     let legacy = !stored.demo_active
-        && crate::model::profile_for(&stored.instance, &stored.last_username) == profile;
+        && (crate::model::profile_for(&stored.instance, &stored.last_username) == profile
+            || (crate::visual_preview::official()
+                && stored.instance.is_empty()
+                && stored.last_username.is_empty()
+                && public_catalog_base(&base)));
     crate::settings_sync::restore_profile(&profile, &mut stored, legacy);
     stored.instance = base.clone();
     stored.demo_active = false;
@@ -1502,6 +1555,9 @@ pub fn begin_real_session(
                 _ => toast("原选集暂不可播放", ToastTone::Error),
             }
         });
+    } else if let Some(query) = resume_query {
+        search_state().update(|search| search.draft = query);
+        run_search();
     }
     toast(
         "已连接实例；密码与会话不会写入本机设置".to_owned(),
@@ -4154,6 +4210,10 @@ pub fn start_playback_portrait(candidate: &Candidate, index: usize) {
 
 fn start_playback_mode(candidate: &Candidate, index: usize, portrait: bool) {
     let owner = session().get_untracked();
+    if !crate::visual_preview::visible_source(&owner.base, &candidate.source) {
+        toast("这个片源未在当前目录开放".to_owned(), ToastTone::Error);
+        return;
+    }
     if owner.guest() {
         global::<PendingGuestPlay>().set(PendingGuestPlay(Some((
             owner.base.clone(),

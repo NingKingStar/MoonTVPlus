@@ -70,7 +70,8 @@ foreach ($crate in 'nsh-base', 'nsh-core', 'nsh-engine', 'nsh-macros', 'nsh-test
     $contents += "$crate = { path = `"../nsh-media/crates/$crate`" }`n"
 }
 [IO.File]::WriteAllText($manifest, $contents)
-[IO.File]::WriteAllText((Join-Path $buildApp 'build.rs'), "fn main() {`n    println!(`"cargo:rustc-cfg=moontv_trial_media`");`n}`n")
+$releaseMarker = if ($Official) { '    println!("cargo:rustc-env=MOONTV_OFFICIAL_RELEASE=1");' }
+[IO.File]::WriteAllText((Join-Path $buildApp 'build.rs'), "fn main() {`n    println!(`"cargo:rustc-cfg=moontv_trial_media`");`n$releaseMarker`n}`n")
 
 $previousTarget = $env:CARGO_TARGET_DIR
 if (!$previousTarget) { $env:CARGO_TARGET_DIR = Join-Path $app 'target' }

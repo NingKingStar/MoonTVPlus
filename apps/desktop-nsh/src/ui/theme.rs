@@ -145,7 +145,7 @@ pub const fn alpha(hex: u32, a: f32) -> AdaptiveColor {
 }
 
 fn shared(legacy: Rgba, light: u32, dark: u32) -> AdaptiveColor {
-    if !crate::visual_preview::trial() {
+    if !crate::visual_preview::modern_shell() {
         return legacy.into();
     }
     AdaptiveColor::rgb(light, dark)
@@ -168,7 +168,7 @@ pub fn info_tint() -> AdaptiveColor {
 }
 
 pub fn sidebar_border() -> AdaptiveColor {
-    if crate::visual_preview::trial() {
+    if crate::visual_preview::modern_shell() {
         AdaptiveColor {
             light: rgba(0x0f172a14).to_hsla(),
             dark: rgba(0x00000000).to_hsla(),
@@ -181,7 +181,7 @@ pub fn sidebar_border() -> AdaptiveColor {
 pub fn keyboard_focus(
     style: nsh_core::element::StyleRefinement,
 ) -> nsh_core::element::StyleRefinement {
-    if crate::visual_preview::trial() {
+    if crate::visual_preview::modern_shell() {
         style.ring(px(2.0)).ring_inset().ring_color(preview_focus())
     } else {
         style
@@ -212,7 +212,7 @@ pub const RADIUS_CARD: f32 = 10.0;
 pub const RADIUS_CONTROL: f32 = 8.0;
 pub const SIDEBAR_W: f32 = 224.0;
 pub fn sidebar_width() -> f32 {
-    if crate::visual_preview::trial() {
+    if crate::visual_preview::modern_shell() {
         156.0
     } else {
         SIDEBAR_W
@@ -220,7 +220,7 @@ pub fn sidebar_width() -> f32 {
 }
 pub const TOPBAR_H: f32 = 64.0;
 pub fn topbar_height() -> f32 {
-    if crate::visual_preview::trial() {
+    if crate::visual_preview::modern_shell() {
         52.0
     } else {
         TOPBAR_H

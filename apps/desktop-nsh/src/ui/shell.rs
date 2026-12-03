@@ -187,7 +187,7 @@ pub fn Shell() -> impl IntoElement {
     pages::settings_cloud::install();
     crate::desktop_notifications::install();
     let search_ref = element_ref();
-    let appearance = crate::visual_preview::trial().then(AppearanceMenu::new);
+    let appearance = crate::visual_preview::modern_shell().then(AppearanceMenu::new);
     #[cfg(moontv_trial_media)]
     effect(move || {
         nsh_platform_windows::set_directional_navigation(
@@ -393,7 +393,7 @@ pub fn Shell() -> impl IntoElement {
 }
 
 fn shell_titlebar(appearance: Option<AppearanceMenu>) -> AnyElement {
-    let trial = crate::visual_preview::trial();
+    let trial = crate::visual_preview::modern_shell();
     view()
         .w_full()
         .h(px(40.0))
@@ -464,7 +464,7 @@ fn nav_divider() -> AnyElement {
 }
 
 fn navigation_sidebar() -> AnyElement {
-    let trial = crate::visual_preview::trial();
+    let trial = crate::visual_preview::modern_shell();
     if trial {
         return view()
             .w(px(sidebar_width()))
@@ -529,7 +529,7 @@ fn navigation_sidebar() -> AnyElement {
         .border_r_1()
         .border_r_color(line())
         .flex_col()
-        .children((!crate::visual_preview::trial()).then(brand))
+        .children((!crate::visual_preview::modern_shell()).then(brand))
         .child(
             view()
                 .px(px(14.0))
@@ -601,12 +601,12 @@ fn brand() -> AnyElement {
                 .size(px(34.0))
                 .rounded(px(10.0))
                 .bg_linear_to_br()
-                .gradient_from(if crate::visual_preview::trial() {
+                .gradient_from(if crate::visual_preview::modern_shell() {
                     text_color()
                 } else {
                     rgb(0xf0c583).into()
                 })
-                .gradient_to(if crate::visual_preview::trial() {
+                .gradient_to(if crate::visual_preview::modern_shell() {
                     text_color()
                 } else {
                     rgb(0xb77b35).into()
@@ -614,7 +614,7 @@ fn brand() -> AnyElement {
                 .items_center()
                 .justify_center()
                 .child(icon(Icon::Film, 19.0, || {
-                    if crate::visual_preview::trial() {
+                    if crate::visual_preview::modern_shell() {
                         sidebar()
                     } else {
                         rgb(0x1b1307).into()
@@ -642,7 +642,7 @@ fn brand() -> AnyElement {
 }
 
 fn nav_row(key: &'static str, label: &'static str, icon_name: Icon) -> AnyElement {
-    let trial = crate::visual_preview::trial();
+    let trial = crate::visual_preview::modern_shell();
     let active = move || state::route().nav_key() == Some(key);
     let accent = move || {
         if trial {
@@ -761,7 +761,7 @@ fn counter(read: impl Fn() -> usize + 'static) -> AnyElement {
 
 fn session_card() -> AnyElement {
     let session = state::session();
-    let trial = crate::visual_preview::trial();
+    let trial = crate::visual_preview::modern_shell();
     view()
         .m(px(if trial { 10.0 } else { 12.0 }))
         .p(px(if trial { 9.0 } else { 12.0 }))
@@ -857,7 +857,7 @@ fn topbar(search_ref: ElementRef) -> AnyElement {
             state::take_search_focus();
         }
     });
-    if crate::visual_preview::trial() {
+    if crate::visual_preview::modern_shell() {
         let can_back =
             computed(|| !state::nav().get().stack.is_empty() || state::route() == Route::Discover);
         return view()
@@ -962,7 +962,7 @@ fn search_backdrop() -> AnyElement {
         view()
             .absolute()
             .top(px(topbar_height()
-                + if crate::visual_preview::trial() {
+                + if crate::visual_preview::modern_shell() {
                     40.0
                 } else {
                     0.0
@@ -1027,7 +1027,7 @@ fn SearchPanel() -> impl IntoElement {
     dynamic(move || {
         let state_ = search.get();
         let has_query = !state_.draft.trim().is_empty();
-        let trial = crate::visual_preview::trial();
+        let trial = crate::visual_preview::modern_shell();
         let panel = view()
             .absolute()
             .top(px(topbar_height() + if trial { 40.0 } else { 0.0 }))
@@ -1260,7 +1260,7 @@ fn suggestion_panel_row(keyword: String, active: bool) -> AnyElement {
 
 fn search_bar(search_ref: ElementRef) -> AnyElement {
     let search = state::search_state();
-    let trial = crate::visual_preview::trial();
+    let trial = crate::visual_preview::modern_shell();
     view()
         .w(px(if trial { 360.0 } else { 390.0 }))
         .flex_shrink(1.0)
@@ -1279,7 +1279,7 @@ fn search_bar(search_ref: ElementRef) -> AnyElement {
             border()
         })
         .focus_within(|s| {
-            s.border_color(if crate::visual_preview::trial() {
+            s.border_color(if crate::visual_preview::modern_shell() {
                 accent()
             } else {
                 accent_border(0.55)
@@ -1370,7 +1370,7 @@ fn search_bar(search_ref: ElementRef) -> AnyElement {
 
 fn status_button() -> AnyElement {
     let session = state::session();
-    let trial = crate::visual_preview::trial();
+    let trial = crate::visual_preview::modern_shell();
     view()
         .h(px(30.0))
         .px(px(if trial { 12.0 } else { 10.0 }))

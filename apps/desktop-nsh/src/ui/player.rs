@@ -100,7 +100,9 @@ pub fn PlayerPage() -> impl IntoElement {
     let keep_controls = move || {
         let p = player.get_untracked();
         let drawer = p.panel_open
-            && (!crate::visual_preview::trial() || p.fullscreen || portrait_mode.get_untracked());
+            && (!crate::visual_preview::modern_shell()
+                || p.fullscreen
+                || portrait_mode.get_untracked());
         drawer || rate_open.get_untracked()
     };
     let show_top = move || {
@@ -665,7 +667,7 @@ pub fn PlayerPage() -> impl IntoElement {
             })
             .into_element()
     });
-    let trial = crate::visual_preview::trial();
+    let trial = crate::visual_preview::modern_shell();
     let docked_rail_w = move || {
         if trial
             && panel_open.get()
@@ -1569,7 +1571,7 @@ fn overlays(video: ElementRef) -> AnyElement {
 }
 
 fn skip_prompt(video: ElementRef) -> AnyElement {
-    let trial = crate::visual_preview::trial();
+    let trial = crate::visual_preview::modern_shell();
     let box_view = if trial {
         view()
             .absolute()
@@ -1663,7 +1665,7 @@ fn skip_prompt(video: ElementRef) -> AnyElement {
 }
 
 fn rate_options(close: Signal<bool>) -> AnyElement {
-    let trial = crate::visual_preview::trial();
+    let trial = crate::visual_preview::modern_shell();
     dynamic(move || {
         let current = stage_rate(normalize_rate(state::settings().get().playback_rate));
         if trial {
@@ -1824,7 +1826,7 @@ fn menu_trigger(open: Signal<bool>, controls: MenuButtons, quality: bool) -> Any
 
 fn rate_button(open: Signal<bool>, (ignore, trigger): (Signal<bool>, ElementRef)) -> AnyElement {
     let settings = state::settings();
-    let trial = crate::visual_preview::trial();
+    let trial = crate::visual_preview::modern_shell();
     dynamic(move || {
         let current = stage_rate(normalize_rate(settings.get().playback_rate));
         if trial {
@@ -1909,7 +1911,7 @@ fn rate_popover(
     fullscreen: Memo<bool>,
     portrait_mode: Memo<bool>,
 ) -> AnyElement {
-    let trial = crate::visual_preview::trial();
+    let trial = crate::visual_preview::modern_shell();
     dynamic(move || {
         if !open.get() {
             return view().into_element();
@@ -2246,7 +2248,7 @@ fn control_bar(
         }
     });
     let is_muted = computed(move || player.get().muted);
-    if crate::visual_preview::trial() && !compact {
+    if crate::visual_preview::modern_shell() && !compact {
         let panel_open = computed(move || player.get().panel_open);
         let panel_tab = computed(move || player.get().panel_tab);
         return view()
@@ -3299,7 +3301,7 @@ fn panel(
     });
     let work = computed(move || player.get().work.clone());
     let tab = computed(move || player.get().panel_tab);
-    let trial = crate::visual_preview::trial();
+    let trial = crate::visual_preview::modern_shell();
     dynamic(move || {
         let (_, current, items) = queue.get();
         let rules = state::settings().get().episode_filter;

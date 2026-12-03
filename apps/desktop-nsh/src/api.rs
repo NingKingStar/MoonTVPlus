@@ -333,7 +333,7 @@ pub(crate) fn candidate_from(
 ) -> Option<Candidate> {
     let source = string(value, "source");
     let id = string(value, "id");
-    if source.is_empty() || id.is_empty() {
+    if source.is_empty() || id.is_empty() || !crate::visual_preview::visible_source(base, &source) {
         return None;
     }
     let title = {
@@ -753,8 +753,10 @@ pub async fn source_sites_scoped(
     special: bool,
 ) -> Result<Vec<Site>, ApiError> {
     if token.is_empty() && !special && crate::state::public_catalog_base(base) {
-        return source_browse::parse_sites(&guest_catalog(base, "op=sources").await?)
-            .map_err(ApiError::BadResponse);
+        let mut sites = source_browse::parse_sites(&guest_catalog(base, "op=sources").await?)
+            .map_err(ApiError::BadResponse)?;
+        sites.retain(|site| crate::visual_preview::visible_source(base, &site.key));
+        return Ok(sites);
     }
     let response = send(
         request(
@@ -772,7 +774,10 @@ pub async fn source_sites_scoped(
     )
     .await
     .map_err(|error| source_error("读取片源列表失败", error))?;
-    source_browse::parse_sites(&parse_json(&response)?).map_err(ApiError::BadResponse)
+    let mut sites =
+        source_browse::parse_sites(&parse_json(&response)?).map_err(ApiError::BadResponse)?;
+    sites.retain(|site| crate::visual_preview::visible_source(base, &site.key));
+    Ok(sites)
 }
 
 pub async fn source_categories(

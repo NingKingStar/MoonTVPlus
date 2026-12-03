@@ -1,10 +1,10 @@
-# MoonTVPlus 1.0.0 for Windows
+# MoonTVPlus 1.0.1 for Windows
 
-Extract the Windows x64 portable ZIP to a folder and run `moontvplus.exe`. Keep the `media` and `runtime` directories beside the executable.
+Extract the Windows x64 portable ZIP to a folder and run `moontvplus.exe`. Keep the `runtime` directory beside the executable.
 
-The default instance is `https://118.89.182.235`. Guests can search and browse the public original catalog. Signing in with a MoonTVPlus account enables the instance sources available to that account. Source availability varies with the upstream service.
+The default instance is `https://118.89.182.235`. Guests can search public metadata when available. If a guest search finds no match, signing in reruns the same query against sources available to the account. The official build hides the server's original QA source and ships without demo media.
 
-The formal executable shares the former NSH appearance build's local identity. On first startup, the official build moves the former `http://127.0.0.1:19300` connection to the public origin and requests a new login. Locally stored data for the former origin remains on disk. Other custom server addresses are preserved.
+The formal executable shares the former NSH appearance build's local identity. It clears a saved demo startup flag and preserves settings, account sessions, and the old demo library. The former `http://127.0.0.1:19300` connection migrates to the public origin and requests a new login. Other custom server addresses are preserved.
 
 ## Rebuild
 
