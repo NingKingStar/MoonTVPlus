@@ -65,3 +65,4 @@ pub fn App() -> impl IntoElement {
     state::install_login_worker();
     ui::shell::Shell::element(())
 }
+mod update;

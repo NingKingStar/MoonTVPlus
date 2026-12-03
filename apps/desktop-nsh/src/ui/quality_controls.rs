@@ -76,24 +76,81 @@ pub fn menu(close: Option<Signal<bool>>) -> AnyElement {
         .child(dynamic(move || {
             let mut buttons = Vec::new();
             let variants = rows.get();
+            let in_popover = close.is_some();
+            let trial_popover = in_popover && crate::visual_preview::modern_shell();
             if !variants.is_empty() {
-                buttons.push(button(
-                    "自动",
-                    if selected.get() == "自动" {
-                        Btn::Primary
-                    } else {
-                        Btn::Secondary
-                    },
-                    move || {
-                        if let Some(open) = close {
-                            open.set(false);
-                        }
-                        let _ = Storage::set_item(key.get_untracked(), "".to_string());
-                        if selected.get_untracked() != "自动" {
-                            state::switch_quality(None);
-                        }
-                    },
-                ));
+                if trial_popover {
+                    let active = selected.get() == "自动";
+                    buttons.push(
+                        view()
+                            .w_full()
+                            .h(px(34.0))
+                            .px(px(12.0))
+                            .rounded(px(8.0))
+                            .bg(if active {
+                                alpha(0x3C3C3C, 1.0)
+                            } else {
+                                alpha(0x000000, 0.0)
+                            })
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .focusable(true)
+                            .focus_visible(keyboard_focus)
+                            .role(AccessibilityRole::Button)
+                            .label("自动".to_owned())
+                            .accessibility_state(AccessibilityState {
+                                selected: active,
+                                ..Default::default()
+                            })
+                            .hover(move |s| {
+                                if active {
+                                    s
+                                } else {
+                                    s.bg(alpha(0xFFFFFF, 0.08))
+                                }
+                            })
+                            .on_press(move || {
+                                if let Some(open) = close {
+                                    open.set(false);
+                                }
+                                let _ = Storage::set_item(key.get_untracked(), "".to_string());
+                                if selected.get_untracked() != "自动" {
+                                    state::switch_quality(None);
+                                }
+                            })
+                            .child(
+                                text("自动")
+                                    .text_size(px(13.0))
+                                    .font_weight(if active {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .text_color(if active { rgb(0xFFFFFF) } else { rgb(0xB4B4BC) }),
+                            )
+                            .children(active.then(|| icon(Icon::Check, 14.0, || rgb(0x00D1D1))))
+                            .into_element(),
+                    );
+                } else {
+                    buttons.push(button(
+                        "自动",
+                        if selected.get() == "自动" {
+                            Btn::Primary
+                        } else {
+                            Btn::Secondary
+                        },
+                        move || {
+                            if let Some(open) = close {
+                                open.set(false);
+                            }
+                            let _ = Storage::set_item(key.get_untracked(), "".to_string());
+                            if selected.get_untracked() != "自动" {
+                                state::switch_quality(None);
+                            }
+                        },
+                    ));
+                }
                 let saved =
                     Storage::get_item(&key.get_untracked()).and_then(|v| v.parse::<u64>().ok());
                 for v in variants {
@@ -103,28 +160,100 @@ pub fn menu(close: Option<Signal<bool>>) -> AnyElement {
                     } else {
                         v.label.clone()
                     };
-                    buttons.push(button(
-                        label,
-                        if active { Btn::Primary } else { Btn::Secondary },
-                        move || {
-                            if let Some(open) = close {
-                                open.set(false);
-                            }
-                            if active {
-                                return;
-                            }
-                            let _ = Storage::set_item(key.get_untracked(), v.bandwidth.to_string());
-                            state::switch_quality(Some(&v));
-                        },
-                    ));
+                    if trial_popover {
+                        let v_click = v.clone();
+                        buttons.push(
+                            view()
+                                .w_full()
+                                .h(px(34.0))
+                                .px(px(12.0))
+                                .rounded(px(8.0))
+                                .bg(if active {
+                                    alpha(0x3C3C3C, 1.0)
+                                } else {
+                                    alpha(0x000000, 0.0)
+                                })
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .focusable(true)
+                                .focus_visible(keyboard_focus)
+                                .role(AccessibilityRole::Button)
+                                .label(label.clone())
+                                .accessibility_state(AccessibilityState {
+                                    selected: active,
+                                    ..Default::default()
+                                })
+                                .hover(move |s| {
+                                    if active {
+                                        s
+                                    } else {
+                                        s.bg(alpha(0xFFFFFF, 0.08))
+                                    }
+                                })
+                                .on_press(move || {
+                                    if let Some(open) = close {
+                                        open.set(false);
+                                    }
+                                    if active {
+                                        return;
+                                    }
+                                    let _ = Storage::set_item(
+                                        key.get_untracked(),
+                                        v_click.bandwidth.to_string(),
+                                    );
+                                    state::switch_quality(Some(&v_click));
+                                })
+                                .child(
+                                    text(label)
+                                        .text_size(px(13.0))
+                                        .font_weight(if active {
+                                            FontWeight::SEMIBOLD
+                                        } else {
+                                            FontWeight::NORMAL
+                                        })
+                                        .text_color(if active {
+                                            rgb(0xFFFFFF)
+                                        } else {
+                                            rgb(0xB4B4BC)
+                                        }),
+                                )
+                                .children(active.then(|| icon(Icon::Check, 14.0, || rgb(0x00D1D1))))
+                                .into_element(),
+                        );
+                    } else {
+                        buttons.push(button(
+                            label,
+                            if active { Btn::Primary } else { Btn::Secondary },
+                            move || {
+                                if let Some(open) = close {
+                                    open.set(false);
+                                }
+                                if active {
+                                    return;
+                                }
+                                let _ =
+                                    Storage::set_item(key.get_untracked(), v.bandwidth.to_string());
+                                state::switch_quality(Some(&v));
+                            },
+                        ));
+                    }
                 }
             }
-            view()
-                .flex_row()
-                .flex_wrap()
-                .gap(px(5.0))
-                .children(buttons)
-                .into_element()
+            if trial_popover {
+                view()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .children(buttons)
+                    .into_element()
+            } else {
+                view()
+                    .flex_row()
+                    .flex_wrap()
+                    .gap(px(5.0))
+                    .children(buttons)
+                    .into_element()
+            }
         }))
         .into_element()
 }

@@ -1,6 +1,6 @@
 [package]
 name = "moontv-native"
-version = "1.0.2"
+version = "1.0.6"
 edition = "2024"
 publish = false
 default-run = "moontv-native"
@@ -16,6 +16,7 @@ path = "src/main.rs"
 
 [dependencies]
 nsh-core = { git = "https://github.com/longbridge/nsh", rev = "2f51d8611677c8a6bbad937b39756e8d0cc45350", default-features = false }
+nsh-updater = { git = "https://github.com/longbridge/nsh", rev = "2f51d8611677c8a6bbad937b39756e8d0cc45350" }
 # `net` is what makes `fetch`, remote images and the relay's upstream HTTP
 # work; the platform's default features are off on purpose (no JS, no WebView).
 nsh-platform-windows = { git = "https://github.com/longbridge/nsh", rev = "2f51d8611677c8a6bbad937b39756e8d0cc45350", default-features = false, features = ["media", "net"] }

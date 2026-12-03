@@ -20,45 +20,58 @@ pub(super) fn clear_cache() {
     SHELVES.with_borrow_mut(|c| c.shelves.clear());
     super::home_cache::clear();
 }
+pub(super) fn hot_shelf_titles() -> Vec<String> {
+    SHELVES.with_borrow(|c| {
+        c.shelves
+            .values()
+            .flat_map(|(_, items)| items.iter().map(|i| i.title.trim().to_owned()))
+            .filter(|t| !t.is_empty())
+            .collect()
+    })
+}
 pub fn preferences() -> AnyElement {
-    panel(
-        "首页内容",
-        "选择账号首页显示的栏目和先后顺序。",
-        dynamic(|| {
-            let settings = state::settings().get();
-            let order = crate::model::ordered_home_sections(&settings);
-            view()
-                .gap(px(8.0))
-                .children(order.iter().enumerate().map(|(i, &(id, label))| {
-                    let hidden = settings.hidden_home.iter().any(|s| s == id);
-                    let move_up = move || {
-                        state::update_settings(|s| {
-                            let mut order = crate::model::ordered_home_sections(s);
-                            if i > 0 {
-                                order.swap(i, i - 1);
-                            }
-                            s.home_order = order.into_iter().map(|(id, _)| id.into()).collect();
-                        })
-                    };
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(8.0))
-                        .child(view().flex_1().child(text(label).text_color(text_color())))
-                        .child(button_enabled("上移", Btn::Ghost, move || i == 0, move_up))
-                        .child(switch(!hidden, move |on| {
+    view()
+        .gap(px(14.0))
+        .child(super::home_curation::settings_panel())
+        .child(panel(
+            "首页栏目与顺序",
+            "选择账号首页显示的栏目和先后顺序。",
+            dynamic(|| {
+                let settings = state::settings().get();
+                let order = crate::model::ordered_home_sections(&settings);
+                view()
+                    .gap(px(8.0))
+                    .children(order.iter().enumerate().map(|(i, &(id, label))| {
+                        let hidden = settings.hidden_home.iter().any(|s| s == id);
+                        let move_up = move || {
                             state::update_settings(|s| {
-                                s.hidden_home.retain(|v| v != id);
-                                if !on {
-                                    s.hidden_home.push(id.into());
+                                let mut order = crate::model::ordered_home_sections(s);
+                                if i > 0 {
+                                    order.swap(i, i - 1);
                                 }
+                                s.home_order = order.into_iter().map(|(id, _)| id.into()).collect();
                             })
-                        }))
-                        .into_element()
-                }))
-                .into_element()
-        }),
-    )
+                        };
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(view().flex_1().child(text(label).text_color(text_color())))
+                            .child(button_enabled("上移", Btn::Ghost, move || i == 0, move_up))
+                            .child(switch(!hidden, move |on| {
+                                state::update_settings(|s| {
+                                    s.hidden_home.retain(|v| v != id);
+                                    if !on {
+                                        s.hidden_home.push(id.into());
+                                    }
+                                })
+                            }))
+                            .into_element()
+                    }))
+                    .into_element()
+            }),
+        ))
+        .into_element()
 }
 
 pub fn connected_page() -> AnyElement {
@@ -136,12 +149,27 @@ pub fn connected_page() -> AnyElement {
             || state::go(Route::Settings),
         ));
     }
+    let trial = crate::visual_preview::modern_shell();
+    let left_pad = if trial && !crate::ui::shell::television_layout() {
+        sidebar_width() + 26.0
+    } else if trial {
+        26.0
+    } else {
+        0.0
+    };
+    let right_pad = if trial { 26.0 } else { 0.0 };
     page_scroll(
         view()
             .gap(px(22.0))
-            .child(crate::ui::site_art::banner("home"))
+            .children((!trial).then(|| crate::ui::site_art::banner("home")))
             .children(show_catalog.then(catalog_pages::home_focus))
-            .children(sections),
+            .child(
+                view()
+                    .pl(px(left_pad))
+                    .pr(px(right_pad))
+                    .gap(px(22.0))
+                    .children(sections),
+            ),
     )
 }
 
@@ -169,7 +197,7 @@ fn shelf(id: &'static str, label: &'static str) -> AnyElement {
         id != "short" && cached.is_none_or(|(time, _)| time.elapsed().as_secs() >= 600);
     if should_load {
         spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
             let query = discover::Query::Categories {
                 kind: if id == "movie" { "movie" } else { "tv" },
                 category: if id == "movie" { "热门" } else { id }.into(),
@@ -192,8 +220,9 @@ fn shelf(id: &'static str, label: &'static str) -> AnyElement {
                             .await
                             .map(|days| {
                                 days.into_iter()
-                                    .find(|day| day.en.eq_ignore_ascii_case(discover::today()))
-                                    .map_or_else(Vec::new, |day| day.items)
+                                    .find(|d| d.en.eq_ignore_ascii_case(discover::today()))
+                                    .map(|d| d.items)
+                                    .unwrap_or_default()
                             })
                     }
                     _ => {
@@ -214,6 +243,11 @@ fn shelf(id: &'static str, label: &'static str) -> AnyElement {
             match answer {
                 Ok(mut items) if !items.is_empty() => {
                     items.truncate(6);
+                    crate::catalog_channels::prefetch_posters(
+                        &owner.base,
+                        &channels,
+                        items.iter().map(|it| it.poster.as_str()),
+                    );
                     SHELVES.with_borrow_mut(|c| {
                         if c.generation == owner.generation && c.channels == channels {
                             c.shelves
@@ -224,7 +258,9 @@ fn shelf(id: &'static str, label: &'static str) -> AnyElement {
                 }
                 Err(error) => {
                     let reason = match error {
-                        ApiError::Http(404 | 405 | 501) | ApiError::Unsupported(_) => "unavailable",
+                        ApiError::Http(400 | 404 | 405 | 501)
+                        | ApiError::Unsupported(_)
+                        | ApiError::BadResponse(_) => "unavailable",
                         ApiError::Forbidden | ApiError::Unauthorized => "access",
                         _ => "temporary",
                     };

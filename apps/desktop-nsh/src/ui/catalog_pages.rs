@@ -141,8 +141,6 @@ fn load_directory() {
         let sites = match result {
             Ok(sites) => sites,
             Err(error) => {
-                // Once permissions cannot be confirmed, even previously rendered
-                // cards for this reload must no longer remain visible.
                 cache.update(|c| {
                     c.lead.clear();
                     c.entries.clear();
@@ -190,7 +188,7 @@ fn load_directory() {
                     append_cards(
                         c.by_kind.entry(kind.clone()).or_default(),
                         rows.iter().cloned(),
-                        6,
+                        8,
                     );
                 }
             }
@@ -198,6 +196,11 @@ fn load_directory() {
         if let Some(cached) = saved.get("lead")
             && !cached.is_empty()
         {
+            crate::catalog_channels::prefetch_posters(
+                &session.base,
+                &channels,
+                cached.iter().map(|w| w.poster.as_str()),
+            );
             crate::logbook::event(
                 "home_first_cards",
                 serde_json::json!({
@@ -222,8 +225,6 @@ fn load_directory() {
                         Err(error) => return Err((site.key, error)),
                     };
                     let rows = links(&site, &classes);
-                    // Start a page as soon as this source has classified results.
-                    // Slow classification on a different source does not hold it back.
                     let early = if index < 8
                         && let Some(row) = rows.first()
                     {
@@ -256,7 +257,15 @@ fn load_directory() {
             });
             if let Some((row, result)) = early {
                 paged.insert((row.source.clone(), row.id.clone()));
-                let (missing, revoked) = apply_page(cache, &mut fresh, &row, result, started);
+                let (missing, revoked) = apply_page(
+                    cache,
+                    &mut fresh,
+                    &row,
+                    result,
+                    started,
+                    &session.base,
+                    &channels,
+                );
                 failed |= missing;
                 denied |= revoked;
             }
@@ -267,7 +276,7 @@ fn load_directory() {
             .entries
             .into_iter()
             .filter(|row| !paged.contains(&(row.source.clone(), row.id.clone())))
-            .filter(|row| fresh.get(row.kind.key()).map_or(0, Vec::len) < 6)
+            .filter(|row| fresh.get(row.kind.key()).map_or(0, Vec::len) < 8)
             .filter(|row| {
                 let count = per_kind.entry(row.kind.key()).or_insert(0);
                 *count += 1;
@@ -288,7 +297,15 @@ fn load_directory() {
             if !current() {
                 return;
             }
-            let (missing, revoked) = apply_page(cache, &mut fresh, &row, result, started);
+            let (missing, revoked) = apply_page(
+                cache,
+                &mut fresh,
+                &row,
+                result,
+                started,
+                &session.base,
+                &channels,
+            );
             failed |= missing;
             denied |= revoked;
         }
@@ -372,6 +389,8 @@ fn apply_page(
     row: &CategoryLink,
     result: Result<source_browse::Page, crate::api_transport::ApiError>,
     started: std::time::Instant,
+    base: &str,
+    channels: &crate::catalog_channels::Channels,
 ) -> (bool, bool) {
     let page = match result {
         Ok(page) => page,
@@ -382,6 +401,13 @@ fn apply_page(
         .into_iter()
         .filter_map(|item| source_card(item, &row.source))
         .collect();
+    if !works.is_empty() {
+        crate::catalog_channels::prefetch_posters(
+            base,
+            channels,
+            works.iter().take(8).map(|w| w.poster.as_str()),
+        );
+    }
     if !works.is_empty() && cache.get_untracked().lead.is_empty() {
         crate::logbook::event(
             "home_first_cards",
@@ -398,11 +424,11 @@ fn apply_page(
     append_cards(
         fresh.entry(kind.into()).or_default(),
         works.iter().cloned(),
-        6,
+        8,
     );
     cache.update(|c| {
         append_unique(&mut c.lead, works.iter().cloned());
-        append_cards(c.by_kind.entry(kind.into()).or_default(), works, 6);
+        append_cards(c.by_kind.entry(kind.into()).or_default(), works, 8);
     });
     (false, false)
 }
@@ -551,7 +577,7 @@ async fn load_short_recommendations(
         Err(
             ApiError::Forbidden
             | ApiError::Unauthorized
-            | ApiError::Http(404 | 405 | 501)
+            | ApiError::Http(400 | 404 | 405 | 501)
             | ApiError::Unsupported(_),
         ) => {
             cache.update(|c| {
@@ -583,10 +609,68 @@ fn recommendation_count(total: usize) -> usize {
 
 pub fn home_focus() -> AnyElement {
     let selected = signal(0usize);
+    let hero_hovered = signal(false);
+    let hero_progress = signal(0.0_f32);
+    let hero_count = signal(0usize);
+    let _auto_rotate = set_interval(std::time::Duration::from_millis(120), move || {
+        if !crate::visual_preview::modern_shell() || state::route() != Route::Home {
+            return;
+        }
+        if hero_hovered.get_untracked() {
+            return;
+        }
+        let count = hero_count.get_untracked();
+        if count <= 1 {
+            return;
+        }
+        let next = hero_progress.get_untracked() + 0.02;
+        if next >= 1.0 {
+            hero_progress.set(0.0);
+            selected.update(|idx| *idx = (*idx + 1) % count);
+        } else {
+            hero_progress.set(next);
+        }
+    });
     dynamic(move || {
         let data = directory();
-        if data.lead.is_empty() {
+        let trial = crate::visual_preview::modern_shell();
+        let left_pad = if trial && !crate::ui::shell::television_layout() {
+            sidebar_width() + 26.
+        } else if trial {
+            26.
+        } else {
+            0.
+        };
+        let right_pad = if trial { 26. } else { 0. };
+        let mut pool = data.lead.clone();
+        for (kind, rows) in &data.by_kind {
+            if !matches!(kind.as_str(), "short" | "short-recommended") {
+                for work in rows {
+                    if !pool.iter().any(|existing| existing.key() == work.key()) {
+                        pool.push(work.clone());
+                    }
+                }
+            }
+        }
+        let works = if trial {
+            let ranked = super::home_curation::rank_hero_works(
+                &pool,
+                &super::home_shelves::hot_shelf_titles(),
+            );
+            super::home_curation::warm_backdrops(&ranked);
+            ranked
+        } else {
+            data.lead.clone()
+        };
+        let featured = works.len().min(5);
+        if hero_count.get_untracked() != featured {
+            hero_count.set(featured);
+        }
+        if featured == 0 {
             return view()
+                .pl(px(left_pad))
+                .pr(px(right_pad))
+                .pt(px(if trial { 68. } else { 0. }))
                 .flex_row()
                 .items_center()
                 .gap(px(10.))
@@ -604,27 +688,58 @@ pub fn home_focus() -> AnyElement {
                 .into_element();
         }
         let refresh = data.incomplete && !data.busy;
-        let works = data.lead;
-        let featured = works.len().min(5);
-        let i = selected.get().min(featured - 1);
-        let recommendations = &works[..recommendation_count(works.len())];
+        let i = selected.get().min(featured.saturating_sub(1));
+        let recommendations = if trial {
+            &pool[..pool.len().min(16)]
+        } else {
+            &works[..recommendation_count(works.len())]
+        };
         view()
-            .gap(px(18.))
-            .child(focus(&works[..featured], i.min(featured - 1), selected))
-            .children(refresh.then(|| button("重试未加载的频道", Btn::Ghost, load_directory)))
-            .child(trial_landscape_section(recommendations))
+            .gap(px(22.))
+            .child(focus_with_motion(
+                &works[..featured],
+                i.min(featured - 1),
+                selected,
+                Some((hero_hovered, hero_progress)),
+            ))
+            .children(refresh.then(|| {
+                view().pl(px(left_pad)).pr(px(right_pad)).child(button(
+                    "重试未加载的频道",
+                    Btn::Ghost,
+                    load_directory,
+                ))
+            }))
+            .child(
+                view()
+                    .pl(px(left_pad))
+                    .pr(px(right_pad))
+                    .child(trial_landscape_section(recommendations)),
+            )
             .children(data.busy.then(|| {
-                text("正在补充频道作品…")
-                    .text_size(px(12.))
-                    .text_color(muted())
+                view().pl(px(left_pad)).pr(px(right_pad)).child(
+                    text("正在补充频道作品…")
+                        .text_size(px(12.))
+                        .text_color(muted()),
+                )
             }))
             .into_element()
     })
 }
 
 pub fn focus(works: &[Work], i: usize, selected: Signal<usize>) -> AnyElement {
+    focus_with_motion(works, i, selected, None)
+}
+
+fn focus_with_motion(
+    works: &[Work],
+    i: usize,
+    selected: Signal<usize>,
+    motion: Option<(Signal<bool>, Signal<f32>)>,
+) -> AnyElement {
+    let trial = crate::visual_preview::modern_shell();
     let work = &works[i];
     let open = work.clone();
+    let play_work = work.clone();
     let image_work = work.clone();
     let blurb = if work.desc.is_empty() {
         work.genres.join(" · ")
@@ -643,6 +758,369 @@ pub fn focus(works: &[Work], i: usize, selected: Signal<usize>) -> AnyElement {
     .collect::<Vec<_>>()
     .join("  ·  ");
     let narrow = window().width.0 < 1180.;
+    if trial {
+        let featured_len = works.len().min(5);
+        let thumb_w = if narrow { 68. } else { 78. };
+        let thumb_h = if narrow { 96. } else { 110. };
+        let first_cand = work.candidates.first().cloned();
+        let is_fav = first_cand
+            .as_ref()
+            .is_some_and(|c| state::library().get().is_favorite(&c.key()));
+        let hero_left_pad = if crate::ui::shell::television_layout() {
+            26.
+        } else {
+            sidebar_width() + 28.
+        };
+        let hero = view()
+            .w_full()
+            .relative()
+            .h(px(if narrow { 420. } else { 470. }))
+            .overflow_hidden()
+            .bg(rgb(0x0e0e10))
+            .on_mouse_enter(move |_: &MouseEvent| {
+                if let Some((hovered, _)) = motion {
+                    hovered.set(true);
+                }
+            })
+            .on_mouse_leave(move |_: &MouseEvent| {
+                if let Some((hovered, _)) = motion {
+                    hovered.set(false);
+                }
+            })
+            .child(cover_layer(&image_work, true))
+            .child(
+                view()
+                    .absolute()
+                    .inset_0()
+                    .bg_linear_to_r()
+                    .gradient_from(alpha(0x121214, 0.72))
+                    .gradient_via(alpha(0x121214, 0.34))
+                    .gradient_to(alpha(0x121214, 0.0))
+                    .pointer_events(PointerEvents::None),
+            )
+            .child(
+                view()
+                    .absolute()
+                    .inset_0()
+                    .bg_linear_to_b()
+                    .gradient_from(alpha(0x121214, 0.08))
+                    .gradient_via(alpha(0x121214, 0.52))
+                    .gradient_to(alpha(0x121214, 0.94))
+                    .pointer_events(PointerEvents::None),
+            )
+            .child(
+                view()
+                    .absolute()
+                    .bottom(px(0.))
+                    .left(px(0.))
+                    .right(px(0.))
+                    .pl(px(hero_left_pad))
+                    .pr(px(26.))
+                    .pb(px(24.))
+                    .flex_row()
+                    .items_end()
+                    .justify_between()
+                    .gap(px(20.))
+                    .child(
+                        view()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .max_w(px(460.))
+                            .gap(px(9.))
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .child(
+                                        view()
+                                            .px(px(6.))
+                                            .py(px(2.))
+                                            .rounded(px(3.))
+                                            .bg(badge_fill())
+                                            .child(
+                                                text(
+                                                    super::home_curation::badge_for(&work.title)
+                                                        .unwrap_or_else(|| {
+                                                            if work.candidates.len() > 1 {
+                                                                format!(
+                                                                    "{} 路片源",
+                                                                    work.candidates.len()
+                                                                )
+                                                            } else {
+                                                                "热播推荐".to_owned()
+                                                            }
+                                                        }),
+                                                )
+                                                .text_size(px(11.))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(rgb(0xffffff)),
+                                            ),
+                                    )
+                                    .child(
+                                        text(info)
+                                            .text_size(px(13.))
+                                            .text_color(alpha(0xffffff, 0.90))
+                                            .number_of_lines(1),
+                                    ),
+                            )
+                            .child(
+                                text(work.title.clone())
+                                    .number_of_lines(2)
+                                    .text_size(px(if narrow { 32. } else { 38. }))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(0xffffff)),
+                            )
+                            .children((!blurb.is_empty()).then(|| {
+                                text(blurb)
+                                    .number_of_lines(1)
+                                    .text_size(px(13.))
+                                    .text_color(alpha(0xffffff, 0.85))
+                            }))
+                            .child(
+                                view()
+                                    .pt(px(6.))
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(10.))
+                                    .child(
+                                        view()
+                                            .h(px(38.))
+                                            .px(px(22.))
+                                            .rounded_full()
+                                            .bg(alpha(0xffffff, 0.18))
+                                            .border_1()
+                                            .border_color(alpha(0xffffff, 0.16))
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(7.))
+                                            .focusable(true)
+                                            .focus_visible(keyboard_focus)
+                                            .role(AccessibilityRole::Button)
+                                            .label("立即播放".to_owned())
+                                            .hover(|s| s.bg(alpha(0xffffff, 0.28)))
+                                            .on_press(move || {
+                                                if let Some(cand) = play_work.candidates.first() {
+                                                    state::play_home_recommendation(cand);
+                                                } else if !play_work.title.trim().is_empty() {
+                                                    state::search_for(play_work.title.clone());
+                                                }
+                                            })
+                                            .child(icon(Icon::Play, 15.0, || rgb(0xffffff)))
+                                            .child(
+                                                text("立即播放")
+                                                    .text_size(px(13.5))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(rgb(0xffffff)),
+                                            ),
+                                    )
+                                    .child(
+                                        view()
+                                            .h(px(38.))
+                                            .px(px(16.))
+                                            .rounded_full()
+                                            .bg(alpha(0xffffff, 0.14))
+                                            .items_center()
+                                            .justify_center()
+                                            .focusable(true)
+                                            .focus_visible(keyboard_focus)
+                                            .role(AccessibilityRole::Button)
+                                            .label("查看详情".to_owned())
+                                            .hover(|s| s.bg(alpha(0xffffff, 0.24)))
+                                            .on_press(move || {
+                                                if open.candidates.is_empty() {
+                                                    state::search_for(open.title.clone());
+                                                } else {
+                                                    state::open_detail(open.clone(), None);
+                                                }
+                                            })
+                                            .child(
+                                                text("详情")
+                                                    .text_size(px(13.))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(rgb(0xffffff)),
+                                            ),
+                                    )
+                                    .children(first_cand.map(|cand| {
+                                        view()
+                                            .size(px(38.))
+                                            .rounded_full()
+                                            .bg(alpha(0xffffff, 0.14))
+                                            .items_center()
+                                            .justify_center()
+                                            .focusable(true)
+                                            .focus_visible(keyboard_focus)
+                                            .role(AccessibilityRole::Button)
+                                            .label(if is_fav {
+                                                "已追剧"
+                                            } else {
+                                                "加入追剧"
+                                            })
+                                            .hover(|s| s.bg(alpha(0xffffff, 0.24)))
+                                            .on_press(move || state::toggle_favorite(&cand))
+                                            .child(icon(Icon::Bookmark, 16.0, move || {
+                                                if is_fav {
+                                                    accent()
+                                                } else {
+                                                    rgb(0xffffff).into()
+                                                }
+                                            }))
+                                    })),
+                            ),
+                    )
+                    .children((featured_len > 1).then(|| {
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(
+                                view()
+                                    .w(px(24.))
+                                    .h(px(thumb_h))
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(px(6.))
+                                    .focusable(true)
+                                    .focus_visible(keyboard_focus)
+                                    .role(AccessibilityRole::Button)
+                                    .label("上一张焦点图".to_owned())
+                                    .hover(|s| s.bg(alpha(0xffffff, 0.14)))
+                                    .on_press(move || {
+                                        if let Some((_, progress)) = motion {
+                                            progress.set(0.0);
+                                        }
+                                        selected.set((i + featured_len - 1) % featured_len);
+                                    })
+                                    .child(icon(Icon::ChevronLeft, 16.0, || alpha(0xffffff, 0.85))),
+                            )
+                            .children(works.iter().take(5).enumerate().map(|(j, w)| {
+                                let title =
+                                    if works.iter().filter(|v| v.title == w.title).count() > 1 {
+                                        format!("{} · {}", w.title, w.year)
+                                    } else {
+                                        w.title.clone()
+                                    };
+                                let thumb_work = w.clone();
+                                let active = i == j;
+                                view()
+                                    .w(px(thumb_w))
+                                    .min_w(px(0.))
+                                    .gap(px(5.))
+                                    .focusable(true)
+                                    .focus_visible(keyboard_focus)
+                                    .role(AccessibilityRole::Button)
+                                    .label(format!("推荐：{title}"))
+                                    .accessibility_state(AccessibilityState {
+                                        selected: active,
+                                        ..Default::default()
+                                    })
+                                    .on_mouse_enter(move |_: &MouseEvent| {
+                                        if i != j {
+                                            if let Some((_, progress)) = motion {
+                                                progress.set(0.0);
+                                            }
+                                            selected.set(j);
+                                        }
+                                    })
+                                    .on_press(move || {
+                                        if active {
+                                            state::open_detail(thumb_work.clone(), None);
+                                        } else {
+                                            if let Some((_, progress)) = motion {
+                                                progress.set(0.0);
+                                            }
+                                            selected.set(j);
+                                        }
+                                    })
+                                    .child(
+                                        view()
+                                            .w(px(thumb_w))
+                                            .h(px(thumb_h))
+                                            .rounded(px(8.))
+                                            .overflow_hidden()
+                                            .relative()
+                                            .border_2()
+                                            .border_color(if active {
+                                                rgb(0xffffff).into()
+                                            } else {
+                                                alpha(0x000000, 0.0)
+                                            })
+                                            .scale(if active { 1.04 } else { 1.0 })
+                                            .transition_transform()
+                                            .duration(|| {
+                                                if crate::visual_preview::motion_enabled() {
+                                                    160.0_f32
+                                                } else {
+                                                    0.0_f32
+                                                }
+                                            })
+                                            .ease_out()
+                                            .opacity(if active { 1.0 } else { 0.72 })
+                                            .child(poster(w, true))
+                                            .children(active.then(|| {
+                                                view()
+                                                    .absolute()
+                                                    .left_0()
+                                                    .right_0()
+                                                    .bottom_0()
+                                                    .h(px(3.))
+                                                    .bg(alpha(0xffffff, 0.35))
+                                                    .child(
+                                                        view()
+                                                            .w(move || {
+                                                                let p = motion
+                                                                    .map(|(_, s)| s.get())
+                                                                    .unwrap_or(0.65);
+                                                                percentage(p.clamp(0.04, 1.0))
+                                                            })
+                                                            .h_full()
+                                                            .bg(rgb(0xffffff)),
+                                                    )
+                                            })),
+                                    )
+                                    .child(
+                                        text(title)
+                                            .number_of_lines(1)
+                                            .truncate()
+                                            .text_size(px(11.5))
+                                            .font_weight(if active {
+                                                FontWeight::SEMIBOLD
+                                            } else {
+                                                FontWeight::NORMAL
+                                            })
+                                            .text_color(if active {
+                                                rgb(0xffffff).into()
+                                            } else {
+                                                alpha(0xffffff, 0.76)
+                                            }),
+                                    )
+                            }))
+                            .child(
+                                view()
+                                    .w(px(24.))
+                                    .h(px(thumb_h))
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(px(6.))
+                                    .focusable(true)
+                                    .focus_visible(keyboard_focus)
+                                    .role(AccessibilityRole::Button)
+                                    .label("下一张焦点图".to_owned())
+                                    .hover(|s| s.bg(alpha(0xffffff, 0.14)))
+                                    .on_press(move || {
+                                        if let Some((_, progress)) = motion {
+                                            progress.set(0.0);
+                                        }
+                                        selected.set((i + 1) % featured_len);
+                                    })
+                                    .child(icon(Icon::ChevronRight, 16.0, || {
+                                        alpha(0xffffff, 0.85)
+                                    })),
+                            )
+                    })),
+            );
+        return hero.into_element();
+    }
     let thumb = if narrow { 76. } else { 88. };
     view()
         .w_full()
@@ -1000,6 +1478,52 @@ pub fn following() -> AnyElement {
                 let mut seen = std::collections::HashSet::new();
                 entries.retain(|entry| seen.insert(work_from_progress(entry).key()));
                 if entries.is_empty() {
+                    if crate::visual_preview::modern_shell() {
+                        return view()
+                            .w_full()
+                            .py(px(80.))
+                            .items_center()
+                            .justify_center()
+                            .gap(px(14.))
+                            .child(
+                                view()
+                                    .w(px(86.))
+                                    .h(px(64.))
+                                    .rounded(px(14.))
+                                    .bg(ep_cell())
+                                    .items_center()
+                                    .justify_center()
+                                    .child(icon(Icon::Play, 26.0, muted)),
+                            )
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(4.))
+                                    .child(
+                                        text("暂无在追，").text_size(px(13.)).text_color(muted()),
+                                    )
+                                    .child(
+                                        view()
+                                            .focusable(true)
+                                            .focus_visible(keyboard_focus)
+                                            .role(AccessibilityRole::Button)
+                                            .label("去片库看看".to_owned())
+                                            .hover(|s| s.opacity(0.85))
+                                            .on_press(state::open_discover)
+                                            .child(
+                                                text("去片库看看")
+                                                    .text_size(px(13.))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(badge_fill()),
+                                            ),
+                                    )
+                                    .child(
+                                        text("更多精彩内容").text_size(px(13.)).text_color(muted()),
+                                    ),
+                            )
+                            .into_element();
+                    }
                     return empty_state(
                         Icon::Play,
                         "还没有待续播的作品",

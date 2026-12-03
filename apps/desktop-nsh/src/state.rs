@@ -4201,6 +4201,35 @@ pub fn start_playback(candidate: &Candidate, index: usize) {
     start_playback_mode(candidate, index, false);
 }
 
+pub fn play_home_recommendation(candidate: &Candidate) {
+    let owner = session().get_untracked();
+    if !owner.connected() || !candidate.episodes.is_empty() {
+        start_playback(candidate, 0);
+        return;
+    }
+    let pinned = candidate.clone();
+    spawn_global(async move {
+        let result = api::detail(
+            &owner.base,
+            &owner.token,
+            &pinned.source,
+            &pinned.id,
+            Some(&pinned),
+        )
+        .await;
+        if session().get_untracked().generation != owner.generation {
+            return;
+        }
+        match result {
+            Ok(detail) if detail.source == pinned.source && detail.id == pinned.id => {
+                start_playback(&detail, 0);
+            }
+            Err(error) if error.is_auth() => session_expired(),
+            _ => toast("该推荐片源暂不可播放", ToastTone::Error),
+        }
+    });
+}
+
 /// Short-drama entry: the same queue and progress, rendered as a 9:16
 /// portrait column with autoplay. Called from the detail page's portrait
 /// action and from a portrait resume record.

@@ -57,7 +57,7 @@ if ($actual -ne $expected -or (Invoke-Checked git @('-C', $backend, 'ls-files', 
 
 $buildApp = Join-Path $scratch ('build-' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $buildApp | Out-Null
-foreach ($item in 'src', 'assets', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'tests') {
+foreach ($item in 'src', 'assets', 'keys', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'tests') {
     Copy-Item -LiteralPath (Join-Path $app $item) -Destination $buildApp -Recurse
 }
 $manifest = Join-Path $buildApp 'Cargo.toml'

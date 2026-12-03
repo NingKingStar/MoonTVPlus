@@ -2063,7 +2063,7 @@ dependencies = [
 
 [[package]]
 name = "moontv-native"
-version = "1.0.2"
+version = "1.0.6"
 dependencies = [
  "chrono",
  "cpal",
@@ -2077,6 +2077,7 @@ dependencies = [
  "nsh-engine",
  "nsh-platform-windows",
  "nsh-testing",
+ "nsh-updater",
  "openh264",
  "percent-encoding",
  "quick-xml",

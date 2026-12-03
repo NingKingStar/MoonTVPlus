@@ -302,7 +302,14 @@ pub fn preview_art(work: &Work, landscape: bool) -> AnyElement {
     } else {
         String::new()
     };
-    let src = if trial && demo_art.is_empty() {
+    let curated = if trial && landscape {
+        crate::ui::pages::home_curation::landscape_cover_for(&work.title).unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let src = if !curated.is_empty() {
+        curated
+    } else if trial && demo_art.is_empty() {
         work.poster.clone()
     } else {
         demo_art
@@ -334,7 +341,8 @@ pub fn preview_art(work: &Work, landscape: bool) -> AnyElement {
     } else {
         String::new()
     };
-    view()
+    let art_hovered = signal(false);
+    let art_box = view()
         .w_full()
         .aspect_ratio(if landscape {
             16.0 / 9.0
@@ -350,7 +358,15 @@ pub fn preview_art(work: &Work, landscape: bool) -> AnyElement {
         .gradient_from(preview_hover())
         .gradient_to(preview_surface())
         .items_center()
-        .justify_center()
+        .justify_center();
+    let art_box = if trial {
+        art_box
+            .on_mouse_enter(move |_: &MouseEvent| art_hovered.set(true))
+            .on_mouse_leave(move |_: &MouseEvent| art_hovered.set(false))
+    } else {
+        art_box
+    };
+    art_box
         .child(icon(Icon::Film, if landscape { 22.0 } else { 32.0 }, muted))
         .children(trial.then(|| {
             text(work.title.clone())
@@ -367,7 +383,7 @@ pub fn preview_art(work: &Work, landscape: bool) -> AnyElement {
                 let Some(source) = originals.get().get(index).cloned() else {
                     return view().into_element();
                 };
-                image(source)
+                let img = image(source)
                     .absolute()
                     .size_full()
                     .object_fit(ResizeMode::Cover)
@@ -375,9 +391,51 @@ pub fn preview_art(work: &Work, landscape: bool) -> AnyElement {
                         if attempt.get_untracked() == index {
                             attempt.set(index + 1);
                         }
+                    });
+                if trial {
+                    img.scale(move || {
+                        if art_hovered.get() && crate::visual_preview::motion_enabled() {
+                            1.04_f32
+                        } else {
+                            1.0_f32
+                        }
                     })
+                    .transition_transform()
+                    .duration(|| {
+                        if crate::visual_preview::motion_enabled() {
+                            180.0_f32
+                        } else {
+                            0.0_f32
+                        }
+                    })
+                    .ease_out()
                     .into_element()
+                } else {
+                    img.into_element()
+                }
             })
+        }))
+        .children(trial.then(|| {
+            view()
+                .size(px(38.0))
+                .rounded_full()
+                .bg(alpha(0x000000, 0.56))
+                .border_1()
+                .border_color(alpha(0xffffff, 0.28))
+                .items_center()
+                .justify_center()
+                .pointer_events(PointerEvents::None)
+                .opacity(move || if art_hovered.get() { 1.0_f32 } else { 0.0_f32 })
+                .transition_opacity()
+                .duration(|| {
+                    if crate::visual_preview::motion_enabled() {
+                        150.0_f32
+                    } else {
+                        0.0_f32
+                    }
+                })
+                .ease_out()
+                .child(icon(Icon::Play, 16.0, || rgb(0xffffff)))
         }))
         .children((trial && !landscape && !work.year.is_empty()).then(|| {
             view()
@@ -458,6 +516,7 @@ pub fn work_card(work: &Work, progress: Option<f32>) -> AnyElement {
         format!("{} · {}", work.year, source_label)
     };
     let preview = crate::visual_preview::styled();
+    let card_hovered = signal(false);
     let card = view()
         .gap(px(8.0))
         .rounded(px(RADIUS_CARD))
@@ -466,16 +525,22 @@ pub fn work_card(work: &Work, progress: Option<f32>) -> AnyElement {
         .role(AccessibilityRole::Button)
         .label(work.title.clone())
         .test_id(&format!("work-card-{}-{}", work.title, work.year))
+        .on_mouse_enter(move |_: &MouseEvent| card_hovered.set(true))
+        .on_mouse_leave(move |_: &MouseEvent| card_hovered.set(false))
         .hover(move |s| {
             if trial {
-                s.opacity(0.92)
+                s
             } else if preview {
                 s.bg(preview_hover())
             } else {
                 s.opacity(0.94)
             }
-        })
-        .active(|s| s.opacity(0.82));
+        });
+    let card = if trial {
+        card
+    } else {
+        card.active(|s| s.opacity(0.82))
+    };
     let card = if preview {
         card.focus(|s| s.ring(px(2.0)).ring_color(preview_focus()))
             .transition_colors()
@@ -500,7 +565,13 @@ pub fn work_card(work: &Work, progress: Option<f32>) -> AnyElement {
                     text(work.title.clone())
                         .text_size(px(14.0))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(text_color())
+                        .text_color(move || {
+                            if trial && card_hovered.get() {
+                                accent()
+                            } else {
+                                text_color()
+                            }
+                        })
                         .number_of_lines(1),
                 )
                 .child(
@@ -555,12 +626,29 @@ pub fn progress_bar(percent: f32, height: f32) -> AnyElement {
 /// Compact artwork for the focus selector, history and continue-watching rows.
 pub fn cover_layer(work: &Work, landscape: bool) -> AnyElement {
     let session = state::session().get_untracked();
+    let account_art = if landscape {
+        crate::ui::pages::home_curation::account_hero_portrait(work)
+    } else {
+        None
+    };
+    let fit = if account_art == Some(true) {
+        ResizeMode::Contain
+    } else {
+        ResizeMode::Cover
+    };
     let local = if session.demo() {
         crate::visual_preview::art(&work.title, landscape)
     } else {
         String::new()
     };
-    let src = if local.is_empty() {
+    let curated = if landscape && account_art.is_none() {
+        crate::ui::pages::home_curation::landscape_cover_for(&work.title).unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let src = if !curated.is_empty() {
+        &curated
+    } else if local.is_empty() {
         &work.poster
     } else {
         &local
@@ -579,7 +667,7 @@ pub fn cover_layer(work: &Work, landscape: bool) -> AnyElement {
         image(url)
             .absolute()
             .size_full()
-            .object_fit(ResizeMode::Cover)
+            .object_fit(fit)
             .on_error(move |_: &str| {
                 if attempt.get_untracked() == index {
                     attempt.set(index + 1);

@@ -95,6 +95,25 @@ pub fn PlayerPage() -> impl IntoElement {
     let comments = super::comments::Comments::new(video_ref);
     let top_token = signal(0_u64);
     let bottom_token = signal(0_u64);
+    let hud_token = signal(0_u64);
+    let hud_visible = signal(false);
+    let hud_playing = signal(player.get_untracked().playing);
+    let prev_playing = signal(player.get_untracked().playing);
+    effect(move || {
+        let now_playing = player.get().playing;
+        if now_playing != prev_playing.get_untracked() {
+            prev_playing.set(now_playing);
+            hud_playing.set(now_playing);
+            let token = hud_token.get_untracked().wrapping_add(1);
+            hud_token.set(token);
+            hud_visible.set(true);
+            set_timeout(Duration::from_millis(650), move || {
+                if hud_token.get_untracked() == token {
+                    hud_visible.set(false);
+                }
+            });
+        }
+    });
     let wide_mode = signal(false);
     let portrait_mode = computed(move || player.get().portrait && !wide_mode.get());
     let keep_controls = move || {
@@ -797,6 +816,53 @@ pub fn PlayerPage() -> impl IntoElement {
             }
         })
         .child(stage)
+        .child(when(
+            move || trial && !super::shell::mini_active(),
+            move || {
+                view()
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .left_0()
+                    .right(move || px(docked_rail_w()))
+                    .items_center()
+                    .justify_center()
+                    .pointer_events(PointerEvents::None)
+                    .z_index(26)
+                    .opacity(move || if hud_visible.get() { 1.0_f32 } else { 0.0_f32 })
+                    .scale(move || if hud_visible.get() { 1.0_f32 } else { 0.88_f32 })
+                    .transition_all()
+                    .duration(|| {
+                        if crate::visual_preview::motion_enabled() {
+                            160.0_f32
+                        } else {
+                            0.0_f32
+                        }
+                    })
+                    .ease_out()
+                    .child(
+                        view()
+                            .size(px(62.0))
+                            .rounded_full()
+                            .bg(alpha(0x000000, 0.56))
+                            .border_1()
+                            .border_color(alpha(0xffffff, 0.16))
+                            .items_center()
+                            .justify_center()
+                            .child(dynamic(move || {
+                                icon(
+                                    if hud_playing.get() {
+                                        Icon::Play
+                                    } else {
+                                        Icon::Pause
+                                    },
+                                    26.0,
+                                    || rgb(0xffffff),
+                                )
+                            })),
+                    )
+            },
+        ))
         .child(when(super::shell::mini_active, move || {
             view()
                 .absolute()
@@ -852,8 +918,8 @@ pub fn PlayerPage() -> impl IntoElement {
             let header = if trial {
                 header
                     .bg_linear_to_b()
-                    .gradient_from(surface().opacity(1.0))
-                    .gradient_to(surface().opacity(0.91))
+                    .gradient_from(alpha(0x000000, 0.78))
+                    .gradient_to(alpha(0x000000, 0.0))
             } else {
                 header.bg(surface()).border_b_1().border_b_color(line())
             };
@@ -865,6 +931,15 @@ pub fn PlayerPage() -> impl IntoElement {
                         0.0_f32
                     }
                 })
+                .transition_opacity()
+                .duration(move || {
+                    if crate::visual_preview::motion_enabled() {
+                        180.0
+                    } else {
+                        0.0_f32
+                    }
+                })
+                .ease_out()
                 .pointer_events(move || {
                     if top_visible.get().0 && !super::shell::mini_active() {
                         PointerEvents::Auto
@@ -885,7 +960,7 @@ pub fn PlayerPage() -> impl IntoElement {
                         .focus_visible(keyboard_focus)
                         .role(AccessibilityRole::Button)
                         .label("返回".to_owned())
-                        .hover(|s| s.bg(hover()))
+                        .hover(|s| s.bg(alpha(0xFFFFFF, 0.14)))
                         .on_press({
                             let window = window.clone();
                             move || {
@@ -895,12 +970,12 @@ pub fn PlayerPage() -> impl IntoElement {
                                 state::leave_player();
                             }
                         })
-                        .child(icon(Icon::ChevronLeft, 16.0, text_color))
+                        .child(icon(Icon::ChevronLeft, 16.0, || rgb(0xF2F2F5)))
                         .child(
                             text("返回")
                                 .text_size(px(13.0))
                                 .font_weight(FontWeight::MEDIUM)
-                                .text_color(text_color()),
+                                .text_color(rgb(0xF2F2F5)),
                         )
                         .into_element()
                 } else {
@@ -923,7 +998,11 @@ pub fn PlayerPage() -> impl IntoElement {
                             text(move || title.clone())
                                 .text_size(px(14.0))
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(text_color())
+                                .text_color(if trial {
+                                    rgb(0xF5F5F7).into()
+                                } else {
+                                    text_color()
+                                })
                                 .number_of_lines(1),
                         )
                         .child(
@@ -931,13 +1010,41 @@ pub fn PlayerPage() -> impl IntoElement {
                                 format!("{} · {}", current_episode.get(), source_name.get())
                             })
                             .text_size(px(10.5))
-                            .text_color(muted())
+                            .text_color(if trial {
+                                alpha(0xffffff, 0.72)
+                            } else {
+                                muted()
+                            })
                             .number_of_lines(1),
                         ),
                 )
                 .child(when(
                     move || !fullscreen.get() && !portrait_mode.get(),
-                    || button("小窗播放", Btn::Ghost, super::shell::toggle_mini),
+                    move || {
+                        if trial {
+                            view()
+                                .h(px(28.0))
+                                .px(px(10.0))
+                                .rounded(px(6.0))
+                                .items_center()
+                                .justify_center()
+                                .focusable(true)
+                                .focus_visible(keyboard_focus)
+                                .role(AccessibilityRole::Button)
+                                .label("小窗播放".to_owned())
+                                .hover(|s| s.bg(alpha(0xffffff, 0.14)))
+                                .on_press(super::shell::toggle_mini)
+                                .child(
+                                    text("小窗播放")
+                                        .text_size(px(12.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(0xF2F2F5)),
+                                )
+                                .into_element()
+                        } else {
+                            button("小窗播放", Btn::Ghost, super::shell::toggle_mini)
+                        }
+                    },
                 ))
                 .child(dynamic(move || {
                     let is_demo = trace
@@ -1003,6 +1110,15 @@ pub fn PlayerPage() -> impl IntoElement {
                         0.0_f32
                     }
                 })
+                .transition_opacity()
+                .duration(move || {
+                    if crate::visual_preview::motion_enabled() {
+                        180.0
+                    } else {
+                        0.0_f32
+                    }
+                })
+                .ease_out()
                 .pointer_events(move || {
                     if bottom_visible.get().0 && !super::shell::mini_active() {
                         PointerEvents::Auto
@@ -1025,6 +1141,57 @@ pub fn PlayerPage() -> impl IntoElement {
                     false,
                 ))
         })
+        .child(when(
+            move || {
+                trial && !super::shell::mini_active() && !fullscreen.get() && !portrait_mode.get()
+            },
+            move || {
+                view()
+                    .absolute()
+                    .right(move || px(docked_rail_w()))
+                    .top_0()
+                    .bottom_0()
+                    .items_center()
+                    .justify_center()
+                    .pointer_events(PointerEvents::None)
+                    .z_index(28)
+                    .child(
+                        view()
+                            .w(px(20.0))
+                            .h(px(56.0))
+                            .rounded_l(px(8.0))
+                            .bg(alpha(0x1E1E22, 0.78))
+                            .border_1()
+                            .border_color(alpha(0xffffff, 0.14))
+                            .items_center()
+                            .justify_center()
+                            .pointer_events(PointerEvents::Auto)
+                            .focusable(true)
+                            .focus_visible(keyboard_focus)
+                            .role(AccessibilityRole::Button)
+                            .label(move || {
+                                if panel_open.get() {
+                                    "收起选集侧栏"
+                                } else {
+                                    "展开选集侧栏"
+                                }
+                            })
+                            .hover(|s| s.bg(alpha(0x3C3C42, 0.92)))
+                            .on_press(move || {
+                                state::player().update(|p| p.panel_open = !p.panel_open);
+                            })
+                            .child(icon(
+                                if panel_open.get() {
+                                    Icon::ChevronRight
+                                } else {
+                                    Icon::ChevronLeft
+                                },
+                                14.0,
+                                || rgb(0xF2F2F5),
+                            )),
+                    )
+            },
+        ))
         .child(dynamic(move || {
             if !rate_open.get() {
                 return view().into_element();
@@ -1146,15 +1313,22 @@ fn loading_stage() -> AnyElement {
                     .items_center()
                     .justify_center()
                     .gap(px(10.0))
-                    .child(icon(
-                        match super::site_art::current().loading.as_str() {
-                            "grid" => Icon::Grid,
-                            "talisman" => Icon::Moon,
-                            _ => Icon::Refresh,
-                        },
-                        28.0,
-                        accent,
-                    ))
+                    .child({
+                        let spin_wrap = view().child(icon(
+                            match super::site_art::current().loading.as_str() {
+                                "grid" => Icon::Grid,
+                                "talisman" => Icon::Moon,
+                                _ => Icon::Refresh,
+                            },
+                            28.0,
+                            accent,
+                        ));
+                        if crate::visual_preview::motion_enabled() {
+                            spin_wrap.animate_spin()
+                        } else {
+                            spin_wrap
+                        }
+                    })
                     .child(
                         text("正在加载剧集…")
                             .text_size(px(15.0))
@@ -1174,7 +1348,14 @@ fn loading_stage() -> AnyElement {
                             .rounded_full()
                             .bg(border())
                             .overflow_hidden()
-                            .child(view().w(px(76.0)).h_full().rounded_full().bg(accent())),
+                            .child({
+                                let bar = view().w(px(76.0)).h_full().rounded_full().bg(accent());
+                                if crate::visual_preview::motion_enabled() {
+                                    bar.animate_pulse()
+                                } else {
+                                    bar
+                                }
+                            }),
                     )
                     .child(
                         text("封面与进度已就绪；正在取回片源与剧集")
@@ -1216,6 +1397,7 @@ fn favorite_button() -> AnyElement {
             return view().into_element();
         };
         let saved = state::library().get().is_favorite(&candidate.key());
+        let trial = crate::visual_preview::modern_shell();
         view()
             .h(px(30.0))
             .px(px(9.0))
@@ -1231,10 +1413,22 @@ fn favorite_button() -> AnyElement {
             } else {
                 "收藏".to_owned()
             })
-            .hover(|s| s.bg(hover()))
+            .hover(move |s| {
+                s.bg(if trial {
+                    alpha(0xffffff, 0.14)
+                } else {
+                    hover()
+                })
+            })
             .on_press(move || state::toggle_favorite(&candidate))
             .child(icon(Icon::Bookmark, 14.0, move || {
-                if saved { accent() } else { muted() }
+                if saved {
+                    accent()
+                } else if trial {
+                    rgb(0xF2F2F5).into()
+                } else {
+                    muted()
+                }
             }))
             .child(
                 text(if saved {
@@ -1243,7 +1437,13 @@ fn favorite_button() -> AnyElement {
                     "收藏".to_owned()
                 })
                 .text_size(px(10.5))
-                .text_color(if saved { accent() } else { muted() }),
+                .text_color(if saved {
+                    accent()
+                } else if trial {
+                    rgb(0xF2F2F5).into()
+                } else {
+                    muted()
+                }),
             )
             .into_element()
     })
@@ -1680,7 +1880,7 @@ fn rate_options(close: Signal<bool>) -> AnyElement {
                         .px(px(12.0))
                         .rounded(px(8.0))
                         .bg(if active {
-                            hover()
+                            alpha(0x3C3C3C, 1.0)
                         } else {
                             alpha(0x000000, 0.0)
                         })
@@ -1695,7 +1895,13 @@ fn rate_options(close: Signal<bool>) -> AnyElement {
                             selected: active,
                             ..Default::default()
                         })
-                        .hover(move |s| if active { s } else { s.bg(hover()) })
+                        .hover(move |s| {
+                            if active {
+                                s
+                            } else {
+                                s.bg(alpha(0xFFFFFF, 0.08))
+                            }
+                        })
                         .on_press(move || {
                             state::set_playback_rate(rate);
                             close.set(false);
@@ -1712,10 +1918,10 @@ fn rate_options(close: Signal<bool>) -> AnyElement {
                                 } else {
                                     FontWeight::NORMAL
                                 })
-                                .text_color(if active { text_color() } else { muted() })
+                                .text_color(if active { rgb(0xFFFFFF) } else { rgb(0xB4B4BC) })
                                 .tabular_nums(),
                         )
-                        .children(active.then(|| icon(Icon::Check, 14.0, accent)))
+                        .children(active.then(|| icon(Icon::Check, 14.0, || rgb(0x00D1D1))))
                         .into_element()
                 }))
                 .into_element();
@@ -1921,7 +2127,7 @@ fn rate_popover(
             return view()
                 .absolute()
                 .left(px(x.clamp(0., (position.width.0 - 166.).max(0.))))
-                .top(px(y.clamp(0., (position.height.0 - 165.).max(0.))))
+                .top(px(y.clamp(0., (position.height.0 - 205.).max(0.))))
                 .w(px(160.))
                 .p(px(6.))
                 .gap(px(3.))
@@ -1954,6 +2160,10 @@ fn rate_popover(
                     quality_menu.set(false);
                     context_at.set(None);
                 }))
+                .child(button("打开设置", Btn::Ghost, move || {
+                    open.set(false);
+                    super::shell::open_settings_modal();
+                }))
                 .into_element();
         }
         if trial {
@@ -1962,18 +2172,37 @@ fn rate_popover(
             } else {
                 56.0
             };
+            let is_quality = quality_menu.get();
+            let animate = crate::visual_preview::motion_enabled();
+            let revealed = signal(!animate);
+            if animate {
+                set_timeout(std::time::Duration::from_millis(16), move || {
+                    revealed.set(true)
+                });
+            }
             return view()
                 .absolute()
                 .right(px(right_offset))
-                .bottom(px(60.0))
-                .w(px(180.0))
-                .p(px(8.0))
-                .rounded(px(10.0))
-                .bg(preview_float())
+                .bottom(px(62.0))
+                .w(px(260.0))
+                .p(px(10.0))
+                .rounded(px(16.0))
+                .bg(rgb(0x262626))
                 .border_1()
-                .border_color(hover())
+                .border_color(alpha(0xFFFFFF, 0.08))
                 .z_index(70)
                 .pointer_events(PointerEvents::Auto)
+                .opacity(move || if revealed.get() { 1.0_f32 } else { 0.0_f32 })
+                .translate_y(move || px(if revealed.get() { 0.0 } else { 8.0 }))
+                .transition_all()
+                .duration(|| {
+                    if crate::visual_preview::motion_enabled() {
+                        150.0_f32
+                    } else {
+                        0.0_f32
+                    }
+                })
+                .ease_out()
                 .flex_col()
                 .gap(px(8.0))
                 .child(
@@ -1982,15 +2211,68 @@ fn rate_popover(
                         .items_center()
                         .justify_between()
                         .px(px(4.0))
+                        .pb(px(4.0))
+                        .border_b_1()
+                        .border_b_color(alpha(0xFFFFFF, 0.08))
                         .child(
-                            text(if quality_menu.get() {
-                                "清晰度"
-                            } else {
-                                "播放倍速"
-                            })
-                            .text_size(px(13.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(text_color()),
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(14.0))
+                                .child(
+                                    view()
+                                        .py(px(2.0))
+                                        .focusable(true)
+                                        .focus_visible(keyboard_focus)
+                                        .role(AccessibilityRole::Tab)
+                                        .label("倍速选择".to_owned())
+                                        .accessibility_state(AccessibilityState {
+                                            selected: !is_quality,
+                                            ..Default::default()
+                                        })
+                                        .on_press(move |_: &PressEvent| quality_menu.set(false))
+                                        .child(
+                                            text("倍速选择")
+                                                .text_size(px(13.0))
+                                                .font_weight(if !is_quality {
+                                                    FontWeight::SEMIBOLD
+                                                } else {
+                                                    FontWeight::NORMAL
+                                                })
+                                                .text_color(if !is_quality {
+                                                    rgb(0xFFFFFF)
+                                                } else {
+                                                    rgb(0x9A9AA2)
+                                                }),
+                                        ),
+                                )
+                                .child(
+                                    view()
+                                        .py(px(2.0))
+                                        .focusable(true)
+                                        .focus_visible(keyboard_focus)
+                                        .role(AccessibilityRole::Tab)
+                                        .label("画质选择".to_owned())
+                                        .accessibility_state(AccessibilityState {
+                                            selected: is_quality,
+                                            ..Default::default()
+                                        })
+                                        .on_press(move |_: &PressEvent| quality_menu.set(true))
+                                        .child(
+                                            text("画质选择")
+                                                .text_size(px(13.0))
+                                                .font_weight(if is_quality {
+                                                    FontWeight::SEMIBOLD
+                                                } else {
+                                                    FontWeight::NORMAL
+                                                })
+                                                .text_color(if is_quality {
+                                                    rgb(0xFFFFFF)
+                                                } else {
+                                                    rgb(0x9A9AA2)
+                                                }),
+                                        ),
+                                ),
                         )
                         .child(
                             view()
@@ -2001,17 +2283,17 @@ fn rate_popover(
                                 .focusable(true)
                                 .focus_visible(keyboard_focus)
                                 .role(AccessibilityRole::Button)
-                                .label(if quality_menu.get() {
+                                .label(if is_quality {
                                     "关闭清晰度菜单"
                                 } else {
                                     "关闭倍速菜单"
                                 })
-                                .hover(|s| s.bg(hover()))
+                                .hover(|s| s.bg(alpha(0xFFFFFF, 0.1)))
                                 .on_press(move |_: &PressEvent| open.set(false))
-                                .child(icon(Icon::Close, 12.0, muted)),
+                                .child(icon(Icon::Close, 12.0, || rgb(0x9A9AA2))),
                         ),
                 )
-                .child(if quality_menu.get() {
+                .child(if is_quality {
                     super::pages::quality_controls::menu(Some(open))
                 } else {
                     rate_options(open)
@@ -2064,6 +2346,7 @@ fn rate_popover(
 }
 
 fn stage_ctrl_icon(name: Icon, label: &'static str, on_press: impl Fn() + 'static) -> AnyElement {
+    let trial = crate::visual_preview::modern_shell();
     view()
         .size(px(30.0))
         .rounded(px(6.0))
@@ -2073,9 +2356,21 @@ fn stage_ctrl_icon(name: Icon, label: &'static str, on_press: impl Fn() + 'stati
         .focus_visible(keyboard_focus)
         .role(AccessibilityRole::Button)
         .label(label)
-        .hover(|s| s.bg(hover()))
+        .hover(move |s| {
+            s.bg(if trial {
+                alpha(0xffffff, 0.14)
+            } else {
+                hover()
+            })
+        })
         .on_press(on_press)
-        .child(icon(name, 17.0, text_color))
+        .child(icon(name, 17.0, move || {
+            if trial {
+                rgb(0xF2F2F5).into()
+            } else {
+                text_color()
+            }
+        }))
         .into_element()
 }
 
@@ -2084,6 +2379,7 @@ fn stage_txt_btn(
     active: impl Fn() -> bool + 'static,
     on_press: impl Fn() + 'static,
 ) -> AnyElement {
+    let trial = crate::visual_preview::modern_shell();
     view()
         .h(px(28.0))
         .px(px(8.0))
@@ -2094,13 +2390,27 @@ fn stage_txt_btn(
         .focus_visible(keyboard_focus)
         .role(AccessibilityRole::Button)
         .label(label)
-        .hover(|s| s.bg(hover()))
+        .hover(move |s| {
+            s.bg(if trial {
+                alpha(0xffffff, 0.14)
+            } else {
+                hover()
+            })
+        })
         .on_press(on_press)
         .child(
             text(label)
                 .text_size(px(12.5))
                 .font_weight(FontWeight::MEDIUM)
-                .text_color(move || if active() { accent() } else { text_color() }),
+                .text_color(move || {
+                    if active() {
+                        accent()
+                    } else if trial {
+                        rgb(0xF2F2F5).into()
+                    } else {
+                        text_color()
+                    }
+                }),
         )
         .into_element()
 }
@@ -2253,12 +2563,12 @@ fn control_bar(
         let panel_tab = computed(move || player.get().panel_tab);
         return view()
             .w_full()
-            .pt(px(8.0))
-            .pb(px(7.0))
+            .pt(px(14.0))
+            .pb(px(9.0))
             .px(px(16.0))
             .bg_linear_to_b()
-            .gradient_from(surface().opacity(0.91))
-            .gradient_to(surface().opacity(1.0))
+            .gradient_from(alpha(0x000000, 0.0))
+            .gradient_to(alpha(0x000000, 0.88))
             .flex_col()
             .gap(px(5.0))
             .child(
@@ -2270,20 +2580,20 @@ fn control_bar(
                     .child(
                         text(move || format_time(position.get()))
                             .text_size(px(11.5))
-                            .text_color(text_color())
+                            .text_color(rgb(0xEAEAEF))
                             .tabular_nums(),
                     )
                     .child(
                         text(move || format_time(duration.get()))
                             .text_size(px(11.5))
-                            .text_color(text_color())
+                            .text_color(rgb(0xEAEAEF))
                             .tabular_nums(),
                     ),
             )
             .child(
                 view()
                     .w_full()
-                    .h(px(14.0))
+                    .h(px(24.0))
                     .relative()
                     .items_center()
                     .justify_center()
@@ -2325,9 +2635,15 @@ fn control_bar(
                     .child(
                         view()
                             .w_full()
-                            .h(move || px(if seek_hover.get().is_some() { 5.0 } else { 3.5 }))
+                            .h(move || {
+                                px(if seek_hover.get().is_some() || seek_dragging.get() {
+                                    6.0
+                                } else {
+                                    3.5
+                                })
+                            })
                             .rounded_full()
-                            .bg(muted().opacity(0.5))
+                            .bg(alpha(0xFFFFFF, 0.25))
                             .overflow_hidden()
                             .child(
                                 view()
@@ -2340,7 +2656,33 @@ fn control_bar(
                     .child(dynamic(move || {
                         let style = super::site_art::current();
                         if style.thumb != "custom" && style.thumb != "preset" {
-                            return view().into_element();
+                            return view()
+                                .absolute()
+                                .left(move || {
+                                    px((shown_progress.get() * track_width.get() - 6.0)
+                                        .clamp(0.0, (track_width.get() - 12.0).max(0.0)))
+                                })
+                                .size(px(12.0))
+                                .rounded_full()
+                                .bg(rgb(0xFFFFFF))
+                                .scale(move || {
+                                    if seek_hover.get().is_some() || seek_dragging.get() {
+                                        1.15_f32
+                                    } else {
+                                        0.85_f32
+                                    }
+                                })
+                                .transition_transform()
+                                .duration(|| {
+                                    if crate::visual_preview::motion_enabled() {
+                                        120.0_f32
+                                    } else {
+                                        0.0_f32
+                                    }
+                                })
+                                .ease_out()
+                                .pointer_events(PointerEvents::None)
+                                .into_element();
                         }
                         let marker = if style.thumb == "custom" && !style.custom.is_empty() {
                             image(style.custom)
@@ -2426,7 +2768,7 @@ fn control_bar(
                                     .focus_visible(keyboard_focus)
                                     .role(AccessibilityRole::Button)
                                     .label("播放 / 暂停".to_owned())
-                                    .hover(|s| s.bg(hover()))
+                                    .hover(|s| s.bg(alpha(0xFFFFFF, 0.14)))
                                     .on_press(move || {
                                         state::cancel_auto_next();
                                         state::toggle_play();
@@ -2439,7 +2781,7 @@ fn control_bar(
                                                 Icon::Play
                                             },
                                             19.0,
-                                            text_color,
+                                            || rgb(0xFFFFFF),
                                         )
                                     })),
                             )
@@ -2461,7 +2803,21 @@ fn control_bar(
                                         player.set(state);
                                     },
                                 )
-                            })),
+                            }))
+                            .child(stage_txt_btn(
+                                "弹幕",
+                                move || panel_open.get() && panel_tab.get() == PanelTab::Comments,
+                                move || {
+                                    let mut state = player.get();
+                                    if state.panel_open && state.panel_tab == PanelTab::Comments {
+                                        state.panel_open = false;
+                                    } else {
+                                        state.panel_open = true;
+                                        state.panel_tab = PanelTab::Comments;
+                                    }
+                                    player.set(state);
+                                },
+                            )),
                     )
                     .child(
                         view()
@@ -3323,6 +3679,7 @@ fn panel(
         };
         if trial {
             let width = player_rail_width();
+            let more_tools = signal(false);
             let trace = player.get_untracked().trace;
             let show_title = trace
                 .as_ref()
@@ -3543,46 +3900,97 @@ fn panel(
                                     )
                                     .into_element()
                             })
-                            .children({
-                                #[cfg(moontv_trial_media)]
-                                {
-                                    Some(
+                            .child(
+                                view()
+                                    .rounded(px(12.0))
+                                    .bg(rail_panel())
+                                    .p(px(12.0))
+                                    .gap(px(8.0))
+                                    .child(
                                         view()
-                                            .gap(px(8.0))
-                                            .child(super::pages::audio_controls::controls())
+                                            .flex_row()
+                                            .items_center()
+                                            .justify_between()
+                                            .focusable(true)
+                                            .focus_visible(keyboard_focus)
+                                            .role(AccessibilityRole::Button)
+                                            .label("更多工具".to_owned())
+                                            .on_press(move || {
+                                                more_tools.set(!more_tools.get_untracked())
+                                            })
                                             .child(
-                                                super::pages::quality_controls::super_resolution(),
+                                                text("更多工具")
+                                                    .text_size(px(12.5))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(text_color()),
+                                            )
+                                            .child(
+                                                text(move || {
+                                                    if more_tools.get() {
+                                                        "收起 ⌃"
+                                                    } else {
+                                                        "展开 ⌄"
+                                                    }
+                                                })
+                                                .text_size(px(11.5))
+                                                .text_color(muted()),
                                             ),
                                     )
-                                }
-                                #[cfg(not(moontv_trial_media))]
-                                {
-                                    None::<AnyElement>
-                                }
-                            })
-                            .child(dynamic(move || {
-                                if room_joined.get() {
-                                    super::pages::room_page::controls()
-                                } else {
-                                    view().into_element()
-                                }
-                            }))
-                            .child(super::pages::quality_controls::controls())
-                            .child(super::pages::media_route_controls::controls())
-                            .child(super::pages::offline_page::select_episodes(player))
-                            .child(work_skip_controls())
-                            .child(super::external_player::controls())
-                            .child(super::pages::cast_controls::controls())
-                            .children(
-                                (state::session().get_untracked().connected()
-                                    && state::session().get_untracked().server_downloads)
-                                    .then(|| {
-                                        button(
-                                            "下载本集到实例",
-                                            Btn::Secondary,
-                                            state::save_current_to_server,
-                                        )
-                                    }),
+                                    .child(dynamic(move || {
+                                        if !more_tools.get() {
+                                            return view().into_element();
+                                        }
+                                        view()
+                                            .gap(px(8.0))
+                                            .children({
+                                                #[cfg(moontv_trial_media)]
+                                                {
+                                                    Some(
+                                                        view()
+                                                            .gap(px(8.0))
+                                                            .child(
+                                                                super::pages::audio_controls::controls(),
+                                                            )
+                                                            .child(
+                                                                super::pages::quality_controls::super_resolution(),
+                                                            ),
+                                                    )
+                                                }
+                                                #[cfg(not(moontv_trial_media))]
+                                                {
+                                                    None::<AnyElement>
+                                                }
+                                            })
+                                            .child(dynamic(move || {
+                                                if room_joined.get() {
+                                                    super::pages::room_page::controls()
+                                                } else {
+                                                    view().into_element()
+                                                }
+                                            }))
+                                            .child(super::pages::quality_controls::controls())
+                                            .child(super::pages::media_route_controls::controls())
+                                            .child(super::pages::offline_page::select_episodes(
+                                                player,
+                                            ))
+                                            .child(work_skip_controls())
+                                            .child(super::external_player::controls())
+                                            .child(super::pages::cast_controls::controls())
+                                            .children(
+                                                (state::session().get_untracked().connected()
+                                                    && state::session()
+                                                        .get_untracked()
+                                                        .server_downloads)
+                                                    .then(|| {
+                                                        button(
+                                                            "下载本集到实例",
+                                                            Btn::Secondary,
+                                                            state::save_current_to_server,
+                                                        )
+                                                    }),
+                                            )
+                                            .into_element()
+                                    })),
                             ),
                     ),
                 );
@@ -3854,11 +4262,18 @@ fn source_row(candidate: &Candidate, player: &Signal<state::PlayerState>) -> Any
 }
 
 fn rail_tab_btn(label: &'static str, active: bool, on_press: impl Fn() + 'static) -> AnyElement {
+    let trial = crate::visual_preview::modern_shell();
     view()
         .h(px(32.0))
         .rounded(px(7.0))
-        .bg(if active { accent_tint() } else { surface() })
-        .px(px(10.0))
+        .bg(if trial {
+            alpha(0x000000, 0.0)
+        } else if active {
+            accent_tint()
+        } else {
+            surface()
+        })
+        .px(px(if trial { 2.0 } else { 10.0 }))
         .items_center()
         .justify_center()
         .focusable(true)
@@ -3879,7 +4294,15 @@ fn rail_tab_btn(label: &'static str, active: bool, on_press: impl Fn() + 'static
                 } else {
                     FontWeight::MEDIUM
                 })
-                .text_color(if active { text_color() } else { muted() }),
+                .text_color(if active {
+                    if trial {
+                        alpha(0xFFFFFF, 1.0)
+                    } else {
+                        text_color()
+                    }
+                } else {
+                    muted()
+                }),
         )
         .into_element()
 }
@@ -4038,7 +4461,7 @@ fn trial_episode_cell(
     name: Option<String>,
 ) -> AnyElement {
     view()
-        .h(px(46.0))
+        .aspect_ratio(1.0)
         .rounded(px(4.0))
         .bg(if active { ep_cell_active() } else { ep_cell() })
         .items_center()

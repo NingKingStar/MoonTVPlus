@@ -354,5 +354,29 @@ pub fn artwork(base: &str, original: &str, c: &Channels) -> Vec<String> {
         }
     }
     add(original.into());
+    if douban && public_url(base).is_some() {
+        add(api_url(
+            base,
+            &format!("api/image-proxy?url={}", encode_query(original)),
+        ));
+    }
     result
+}
+
+pub fn prefetch_posters<'a>(base: &str, c: &Channels, urls: impl IntoIterator<Item = &'a str>) {
+    let targets: Vec<String> = urls
+        .into_iter()
+        .filter(|u| !u.trim().is_empty())
+        .filter_map(|u| artwork(base, u, c).into_iter().next())
+        .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
+        .take(24)
+        .collect();
+    if targets.is_empty() {
+        return;
+    }
+    nsh_core::prelude::spawn(async move {
+        for url in targets {
+            let _ = nsh_core::prelude::prefetch_image(url).await;
+        }
+    });
 }

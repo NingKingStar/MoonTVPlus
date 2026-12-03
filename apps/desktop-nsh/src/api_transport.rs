@@ -310,13 +310,25 @@ fn proxy_for(url: &str) -> Option<&'static str> {
 }
 
 fn agent(seconds: u64, proxy: Option<&str>) -> ureq::Agent {
+    type AgentPool = std::collections::BTreeMap<(u64, Option<String>), ureq::Agent>;
+    static POOL: OnceLock<Mutex<AgentPool>> = OnceLock::new();
+    let key = (seconds, proxy.map(str::to_owned));
+    let map = POOL.get_or_init(|| Mutex::new(AgentPool::new()));
+    if let Some(existing) = map.lock().unwrap().get(&key).cloned() {
+        return existing;
+    }
     let mut builder = ureq::AgentBuilder::new()
         .redirects(0)
+        .max_idle_connections(32)
+        .max_idle_connections_per_host(12)
+        .timeout_connect(Duration::from_secs(seconds.clamp(2, 6)))
         .timeout(Duration::from_secs(seconds));
     if let Some(proxy) = proxy.and_then(|p| ureq::Proxy::new(p).ok()) {
         builder = builder.proxy(proxy);
     }
-    builder.build()
+    let built = builder.build();
+    map.lock().unwrap().insert(key, built.clone());
+    built
 }
 
 /// Builder that resolves the same proxy as ordinary API calls. Streaming

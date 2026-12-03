@@ -99,6 +99,113 @@ impl AppearanceMenu {
     }
 
     pub fn trigger(self) -> AnyElement {
+        let trial = crate::visual_preview::modern_shell();
+        if trial {
+            return view()
+                .element_ref(&self.trigger)
+                .window_drag(false)
+                .h(px(32.0))
+                .px(px(12.0))
+                .rounded_full()
+                .border_1()
+                .flex_row()
+                .items_center()
+                .justify_center()
+                .gap(px(6.0))
+                .focusable(true)
+                .role(AccessibilityRole::Button)
+                .label("外观")
+                .accessibility_state(move || AccessibilityState {
+                    expanded: Some(self.open.get()),
+                    has_popup: true,
+                    ..Default::default()
+                })
+                .focus_visible(|s| s.ring(px(2.0)).ring_color(preview_focus()))
+                .bg(move || {
+                    if self.open.get() {
+                        if super::shell::home_hero_overlay() {
+                            alpha(0xffffff, 0.28)
+                        } else {
+                            raised()
+                        }
+                    } else if super::shell::home_hero_overlay() {
+                        alpha(0xffffff, 0.16)
+                    } else {
+                        raised()
+                    }
+                })
+                .border_color(move || {
+                    if super::shell::home_hero_overlay() {
+                        alpha(0xffffff, 0.24)
+                    } else {
+                        border()
+                    }
+                })
+                .hover(|s| {
+                    s.bg(|| {
+                        if super::shell::home_hero_overlay() {
+                            alpha(0xffffff, 0.28)
+                        } else {
+                            hover()
+                        }
+                    })
+                })
+                .on_press(move || {
+                    if self.open.get_untracked() {
+                        self.close(true);
+                    } else {
+                        state::close_search_panel();
+                        self.open.set(true);
+                    }
+                })
+                .child(dynamic(move || {
+                    icon(
+                        if self.light.get() {
+                            Icon::Sun
+                        } else {
+                            Icon::Moon
+                        },
+                        15.0,
+                        move || {
+                            if super::shell::home_hero_overlay() {
+                                alpha(0xffffff, 0.96)
+                            } else {
+                                muted()
+                            }
+                        },
+                    )
+                }))
+                .child(
+                    text("外观")
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(move || {
+                            if super::shell::home_hero_overlay() {
+                                alpha(0xffffff, 0.96)
+                            } else {
+                                text_color()
+                            }
+                        }),
+                )
+                .child(dynamic(move || {
+                    icon(
+                        if self.open.get() {
+                            Icon::ChevronUp
+                        } else {
+                            Icon::ChevronDown
+                        },
+                        12.0,
+                        move || {
+                            if super::shell::home_hero_overlay() {
+                                alpha(0xffffff, 0.85)
+                            } else {
+                                muted()
+                            }
+                        },
+                    )
+                }))
+                .into_element();
+        }
         view()
             .element_ref(&self.trigger)
             .window_drag(false)
@@ -204,6 +311,13 @@ fn theme_overlay(menu: AppearanceMenu) -> impl IntoElement {
         },
         move |_| menu.close(true),
     );
+    let animate = crate::visual_preview::motion_enabled();
+    let revealed = signal(!animate);
+    if animate {
+        set_timeout(std::time::Duration::from_millis(16), move || {
+            revealed.set(true)
+        });
+    }
     view()
         .absolute()
         .inset_0()
@@ -212,7 +326,7 @@ fn theme_overlay(menu: AppearanceMenu) -> impl IntoElement {
         .child(
             view()
                 .absolute()
-                .top(px(40.0))
+                .top(px(topbar_height()))
                 .bottom(px(0.0))
                 .left(px(0.0))
                 .right(px(0.0))
@@ -222,10 +336,21 @@ fn theme_overlay(menu: AppearanceMenu) -> impl IntoElement {
         .child(
             view()
                 .absolute()
-                .top(px(46.0))
-                .right(px(150.0))
+                .top(px(topbar_height() + 6.0))
+                .right(px(216.0))
                 .w(px(192.0))
                 .pointer_events(PointerEvents::Auto)
+                .opacity(move || if revealed.get() { 1.0_f32 } else { 0.0_f32 })
+                .translate_y(move || px(if revealed.get() { 0.0 } else { -6.0 }))
+                .transition_all()
+                .duration(|| {
+                    if crate::visual_preview::motion_enabled() {
+                        150.0_f32
+                    } else {
+                        0.0_f32
+                    }
+                })
+                .ease_out()
                 .p(px(8.0))
                 .gap(px(4.0))
                 .rounded(px(11.0))

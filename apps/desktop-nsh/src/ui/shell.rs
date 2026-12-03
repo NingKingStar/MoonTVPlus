@@ -117,6 +117,37 @@ pub fn toggle_mini() {
 }
 
 #[derive(Clone, Default, PartialEq)]
+struct SettingsModalOpen(bool);
+
+pub fn open_settings_modal() {
+    global::<SettingsModalOpen>().set(SettingsModalOpen(true));
+}
+
+pub fn close_settings_modal() {
+    global::<SettingsModalOpen>().set(SettingsModalOpen(false));
+}
+
+#[derive(Clone, Default, PartialEq)]
+struct HomeScrolled(bool);
+
+pub fn set_home_scrolled(scrolled: bool) {
+    if global::<HomeScrolled>().get_untracked().0 != scrolled {
+        global::<HomeScrolled>().set(HomeScrolled(scrolled));
+    }
+}
+
+pub fn home_scrolled() -> bool {
+    global::<HomeScrolled>().get().0
+}
+
+pub fn home_hero_overlay() -> bool {
+    crate::visual_preview::modern_shell()
+        && !television_layout()
+        && state::route() == Route::Home
+        && !home_scrolled()
+}
+
+#[derive(Clone, Default, PartialEq)]
 struct TVLayout(Option<u64>);
 pub(super) fn television_layout() -> bool {
     let owner = state::session().get();
@@ -197,13 +228,14 @@ pub fn Shell() -> impl IntoElement {
                 && !appearance.is_some_and(|m| m.is_open()),
         )
     });
+    let trial = crate::visual_preview::modern_shell();
     let window = current_window();
     effect({
         let window = window.clone();
         move || {
             let mut title_bar = TitleBarOptions::default();
             title_bar.style = TitleBarStyle::Hidden;
-            title_bar.height = Some(Points(40.0));
+            title_bar.height = Some(Points(if trial { 54.0 } else { 40.0 }));
             let mut attributes = WindowAttributes::default();
             attributes.title_bar = Some(title_bar);
             attributes.min_size = Some(Some(Size::new(Points(1100.0), Points(700.0))));
@@ -211,7 +243,7 @@ pub fn Shell() -> impl IntoElement {
             window.set_placement(load_window_placement());
             crate::logbook::event(
                 "window_chrome",
-                serde_json::json!({"style": "hidden", "height": 40}),
+                serde_json::json!({"style": "hidden", "height": if trial { 54 } else { 40 }}),
             );
         }
     });
@@ -221,11 +253,20 @@ pub fn Shell() -> impl IntoElement {
         }
     });
     let player_fullscreen = computed(|| state::player().get().fullscreen);
-    let titlebar_visible = computed(|| {
-        state::route() != Route::Player
-            || (!mini_active()
-                && !state::player().get().fullscreen
-                && state::player_top_chrome().get().0)
+    effect(move || {
+        let _ = state::route();
+        let _ = television_layout();
+        close_settings_modal();
+    });
+    let titlebar_visible = computed(move || {
+        if trial {
+            false
+        } else {
+            state::route() != Route::Player
+                || (!mini_active()
+                    && !state::player().get().fullscreen
+                    && state::player_top_chrome().get().0)
+        }
     });
     effect({
         let window = window.clone();
@@ -237,7 +278,13 @@ pub fn Shell() -> impl IntoElement {
             let player_mode = state::route() == Route::Player;
             let mut title_bar = TitleBarOptions::default();
             title_bar.style = TitleBarStyle::Hidden;
-            title_bar.height = Some(Points(if hidden { 0.1 } else { 40.0 }));
+            title_bar.height = Some(Points(if hidden {
+                0.1
+            } else if trial && !player_mode {
+                54.0
+            } else {
+                40.0
+            }));
             let mut attributes = WindowAttributes::default();
             attributes.title_bar = Some(title_bar);
             attributes.frame = Some(if player_mode {
@@ -302,6 +349,8 @@ pub fn Shell() -> impl IntoElement {
         .child(dynamic(move || {
             view()
                 .flex_1()
+                .min_h(px(0.0))
+                .overflow_hidden()
                 .child(if state::route() == Route::Player {
                     view()
                         .flex_1()
@@ -309,7 +358,102 @@ pub fn Shell() -> impl IntoElement {
                         .child(PlayerPage::element(()))
                         .into_element()
                 } else {
-                    let hide_sidebar = television_layout();
+                    let hide_sidebar =
+                        television_layout() || (trial && state::route() == Route::Discover);
+                    let overlay_home_topbar =
+                        trial && !television_layout() && state::route() == Route::Home;
+                    let page_host = view().flex_1().min_h(px(0.0)).child(dynamic(move || {
+                        match state::route() {
+                            Route::Connect => pages::connect_page(),
+                            Route::Home => pages::home_page(),
+                            Route::Following => pages::catalog_pages::following(),
+                            Route::Channel(kind) => pages::catalog_pages::channel(kind),
+                            Route::Discover => pages::discover_page(),
+                            Route::Editorial => pages::editorial::page(),
+                            Route::Sources => pages::source_browse_page(),
+                            Route::Duanju => pages::duanju_page(),
+                            Route::Search => pages::search_page(),
+                            Route::Detail(_) => pages::detail_page(),
+                            Route::WorkInfo(title, year) => pages::work_info::page(title, year),
+                            Route::Favorites => pages::favorites_page(),
+                            Route::History => pages::history_page(),
+                            Route::ScanLogin(base, telegram) => {
+                                pages::account_page::scan_login(base, telegram)
+                            }
+                            Route::Register(base) => pages::account_page::registration(base),
+                            Route::Account => pages::account_page::page(),
+                            Route::Admin => pages::admin_page::page(),
+                            Route::AdminDevices(name) => pages::account_page::managed_devices(name),
+                            Route::AdminCatalog => pages::admin_catalog_page::page(),
+                            Route::Rooms => pages::room_page::page(),
+                            Route::Television => pages::television::page(),
+                            Route::AdminScripts => pages::admin_scripts_page::page(),
+                            Route::AdminDocument => pages::admin_document_page::page(),
+                            Route::AdminSettings => pages::admin_settings::page(),
+                            Route::AdminAccess(name) => pages::admin_access_page::page(name),
+                            Route::Station(s, c) => pages::live_page::page(Some((s, c))),
+                            Route::Live => pages::live_page::page(None),
+                            Route::Offline => pages::offline_page::page(),
+                            Route::Downloads => pages::server_download_page::page(),
+                            Route::Inbox => pages::inbox_page(),
+                            Route::Chat(context) => pages::chat_page::page(context),
+                            Route::Settings => pages::settings_page(),
+                            Route::Player => PlayerPage::element(()).into_element(),
+                        }
+                    }));
+                    if trial && !television_layout() {
+                        if overlay_home_topbar {
+                            return view()
+                                .flex_1()
+                                .min_h(px(0.0))
+                                .overflow_hidden()
+                                .relative()
+                                .bg(bg())
+                                .child(page_host)
+                                .child(
+                                    view()
+                                        .absolute()
+                                        .top(px(topbar_height()))
+                                        .left_0()
+                                        .bottom_0()
+                                        .z_index(40)
+                                        .child(dynamic(navigation_sidebar)),
+                                )
+                                .child(
+                                    view()
+                                        .absolute()
+                                        .top_0()
+                                        .left_0()
+                                        .right_0()
+                                        .z_index(45)
+                                        .child(dynamic(move || topbar(search_ref, appearance))),
+                                )
+                                .into_element();
+                        }
+                        return view()
+                            .flex_1()
+                            .min_h(px(0.0))
+                            .overflow_hidden()
+                            .flex_col()
+                            .bg(bg())
+                            .child(topbar(search_ref, appearance))
+                            .child(
+                                view()
+                                    .flex_1()
+                                    .min_h(px(0.0))
+                                    .overflow_hidden()
+                                    .flex_row()
+                                    .children((!hide_sidebar).then(navigation_sidebar))
+                                    .child(page_host),
+                            )
+                            .into_element();
+                    }
+                    let main_col = view()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .children(television_layout().then(television_navigation))
+                        .child(topbar(search_ref, appearance))
+                        .child(page_host);
                     view()
                         .flex_1()
                         .flex_row()
@@ -321,62 +465,7 @@ pub fn Shell() -> impl IntoElement {
                             }
                         })
                         .children((!hide_sidebar).then(navigation_sidebar))
-                        .child(
-                            view()
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .children(television_layout().then(television_navigation))
-                                .child(topbar(search_ref))
-                                .child(view().flex_1().min_h(px(0.0)).child(dynamic(move || {
-                                    match state::route() {
-                                        Route::Connect => pages::connect_page(),
-                                        Route::Home => pages::home_page(),
-                                        Route::Following => pages::catalog_pages::following(),
-                                        Route::Channel(kind) => pages::catalog_pages::channel(kind),
-                                        Route::Discover => pages::discover_page(),
-                                        Route::Editorial => pages::editorial::page(),
-                                        Route::Sources => pages::source_browse_page(),
-                                        Route::Duanju => pages::duanju_page(),
-                                        Route::Search => pages::search_page(),
-                                        Route::Detail(_) => pages::detail_page(),
-                                        Route::WorkInfo(title, year) => {
-                                            pages::work_info::page(title, year)
-                                        }
-                                        Route::Favorites => pages::favorites_page(),
-                                        Route::History => pages::history_page(),
-                                        Route::ScanLogin(base, telegram) => {
-                                            pages::account_page::scan_login(base, telegram)
-                                        }
-                                        Route::Register(base) => {
-                                            pages::account_page::registration(base)
-                                        }
-                                        Route::Account => pages::account_page::page(),
-                                        Route::Admin => pages::admin_page::page(),
-                                        Route::AdminDevices(name) => {
-                                            pages::account_page::managed_devices(name)
-                                        }
-                                        Route::AdminCatalog => pages::admin_catalog_page::page(),
-                                        Route::Rooms => pages::room_page::page(),
-                                        Route::Television => pages::television::page(),
-                                        Route::AdminScripts => pages::admin_scripts_page::page(),
-                                        Route::AdminDocument => pages::admin_document_page::page(),
-                                        Route::AdminSettings => pages::admin_settings::page(),
-                                        Route::AdminAccess(name) => {
-                                            pages::admin_access_page::page(name)
-                                        }
-                                        Route::Station(s, c) => {
-                                            pages::live_page::page(Some((s, c)))
-                                        }
-                                        Route::Live => pages::live_page::page(None),
-                                        Route::Offline => pages::offline_page::page(),
-                                        Route::Downloads => pages::server_download_page::page(),
-                                        Route::Inbox => pages::inbox_page(),
-                                        Route::Chat(context) => pages::chat_page::page(context),
-                                        Route::Settings => pages::settings_page(),
-                                        Route::Player => PlayerPage::element(()).into_element(),
-                                    }
-                                }))),
-                        )
+                        .child(main_col)
                         .into_element()
                 })
                 .into_element()
@@ -385,6 +474,10 @@ pub fn Shell() -> impl IntoElement {
         .child(search_backdrop())
         .child(search_panel_overlay())
         .children(appearance.map(AppearanceMenu::overlay))
+        .child(when(
+            || global::<SettingsModalOpen>().get().0,
+            pages::settings_modal_dialog,
+        ))
         .child(when(
             || state::guest_login().get().open,
             pages::guest_login_dialog,
@@ -459,61 +552,103 @@ fn nav_divider() -> AnyElement {
         .h(px(1.0))
         .mx(px(10.0))
         .my(px(7.0))
-        .bg(line())
+        .bg(move || {
+            if home_hero_overlay() {
+                alpha(0xffffff, 0.14)
+            } else {
+                line()
+            }
+        })
         .into_element()
 }
 
 fn navigation_sidebar() -> AnyElement {
     let trial = crate::visual_preview::modern_shell();
     if trial {
-        return view()
+        let hero_scrim_h = if window().width.0 < 1180.0 {
+            420.0 - topbar_height()
+        } else {
+            470.0 - topbar_height()
+        };
+        let base = view()
             .w(px(sidebar_width()))
             .h_full()
-            .bg(sidebar())
-            .border_r_1()
-            .border_r_color(sidebar_border())
+            .relative()
             .flex_col()
-            .child(
-                view()
-                    .px(px(10.0))
-                    .pt(px(8.0))
-                    .gap(px(2.0))
-                    .child(nav_row("home", "首页", Icon::Home))
-                    .child(nav_row("following", "你正在追", Icon::Play))
-                    .child(dynamic(|| {
-                        let catalog = pages::catalog_pages::directory();
-                        view()
-                            .gap(px(2.))
-                            .children(
-                                [
-                                    ("tv", "电视剧"),
-                                    ("movie", "电影"),
-                                    ("show", "综艺"),
-                                    ("anime", "动漫"),
-                                ]
-                                .into_iter()
-                                .filter(|(key, _)| {
-                                    catalog.entries.iter().any(|r| r.kind.key() == *key)
-                                })
-                                .map(|(key, label)| nav_row(key, label, Icon::Film)),
-                            )
-                            .children(
-                                (catalog.shorts || state::session().get().demo())
-                                    .then(|| nav_row("duanju", "短剧", Icon::Film)),
-                            )
-                            .into_element()
-                    }))
-                    .child(nav_divider())
-                    .child(nav_row("discover", "片库筛选", Icon::Grid))
-                    .child(nav_row("sources", "单源浏览", Icon::Server))
-                    .child(nav_row("live", "电视直播", Icon::Film))
-                    .child(nav_divider())
-                    .child(nav_row("history", "观看历史", Icon::History))
-                    .child(nav_row("favorites", "我的收藏", Icon::Bookmark))
-                    .child(nav_row("settings", "设置", Icon::Settings)),
+            .transition_colors()
+            .duration(|| {
+                if crate::visual_preview::motion_enabled() {
+                    180.0_f32
+                } else {
+                    0.0_f32
+                }
+            })
+            .ease_out()
+            .style_when(home_hero_overlay, |s| s.bg(alpha(0x000000, 0.0)))
+            .style_when(
+                || !home_hero_overlay(),
+                |s| {
+                    s.bg(sidebar())
+                        .border_r_1()
+                        .border_r_color(sidebar_border())
+                },
             )
-            .child(view().flex_1())
-            .child(session_card())
+            .child(when(home_hero_overlay, move || {
+                view()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .right_0()
+                    .h(px(hero_scrim_h))
+                    .bg_linear_to_r()
+                    .gradient_from(alpha(0x101012, 0.84))
+                    .gradient_via(alpha(0x101012, 0.48))
+                    .gradient_to(alpha(0x101012, 0.0))
+                    .pointer_events(PointerEvents::None)
+            }));
+        return base
+            .child(
+                scroll().flex_1().child(
+                    view()
+                        .px(px(10.0))
+                        .pt(px(8.0))
+                        .pb(px(14.0))
+                        .gap(px(2.0))
+                        .child(nav_row("home", "首页", Icon::Home))
+                        .child(nav_row("following", "你正在追", Icon::Play))
+                        .child(dynamic(|| {
+                            let catalog = pages::catalog_pages::directory();
+                            view()
+                                .gap(px(2.))
+                                .children(
+                                    [
+                                        ("tv", "电视剧"),
+                                        ("movie", "电影"),
+                                        ("show", "综艺"),
+                                        ("anime", "动漫"),
+                                    ]
+                                    .into_iter()
+                                    .filter(|(key, _)| {
+                                        catalog.entries.iter().any(|r| r.kind.key() == *key)
+                                    })
+                                    .map(|(key, label)| nav_row(key, label, Icon::Film)),
+                                )
+                                .children(
+                                    (catalog.shorts || state::session().get().demo())
+                                        .then(|| nav_row("duanju", "短剧", Icon::Film)),
+                                )
+                                .into_element()
+                        }))
+                        .child(nav_divider())
+                        .child(nav_row("discover", "片库筛选", Icon::Grid))
+                        .child(nav_row("sources", "单源浏览", Icon::Server))
+                        .child(nav_row("live", "电视直播", Icon::Film))
+                        .child(nav_divider())
+                        .child(nav_row("history", "观看历史", Icon::History))
+                        .child(nav_row("favorites", "我的收藏", Icon::Bookmark))
+                        .child(nav_row("settings", "设置", Icon::Settings)),
+                ),
+            )
             .into_element();
     }
     view()
@@ -670,22 +805,39 @@ fn nav_row(key: &'static str, label: &'static str, icon_name: Icon) -> AnyElemen
             ..AccessibilityState::default()
         })
         .test_id(&format!("nav-{key}"))
-        .style_when(active, move |s| {
-            s.bg(if trial { accent_tint() } else { raised() })
+        .style_when(active, move |s| if trial { s } else { s.bg(raised()) })
+        .hover(move |s| {
+            if trial {
+                s.bg(|| {
+                    if home_hero_overlay() {
+                        alpha(0xffffff, 0.10)
+                    } else {
+                        alpha(0xffffff, 0.04)
+                    }
+                })
+            } else {
+                s.bg(hover())
+            }
         })
-        .hover(|s| s.bg(hover()))
         .active(|s| s.opacity(0.8))
         .on_press(move || match key {
             "discover" => state::open_discover(),
             "sources" => state::open_sources(),
             "duanju" => state::open_duanju(),
+            "settings" if trial => open_settings_modal(),
             _ => state::go(route_for_key(key)),
         })
         .child(icon(
             icon_name,
             if trial { 16.0 } else { 17.0 },
             move || {
-                if active() { accent() } else { muted() }
+                if active() {
+                    accent()
+                } else if home_hero_overlay() {
+                    alpha(0xffffff, 0.86)
+                } else {
+                    muted()
+                }
             },
         ))
         .child(
@@ -696,6 +848,8 @@ fn nav_row(key: &'static str, label: &'static str, icon_name: Icon) -> AnyElemen
                 .text_color(move || {
                     if active() {
                         if trial { accent() } else { text_color() }
+                    } else if home_hero_overlay() {
+                        alpha(0xffffff, 0.86)
                     } else {
                         muted()
                     }
@@ -823,34 +977,95 @@ fn status_dot() -> AnyElement {
         .into_element()
 }
 
-fn topbar_quick_action(icon_name: Icon, label: &'static str, target: Route) -> AnyElement {
-    let target_check = target.clone();
-    let active = computed(move || state::route() == target_check);
+fn topbar_stack_action(
+    icon_name: Icon,
+    label: &'static str,
+    active: impl Fn() -> bool + Copy + 'static,
+    on_press: impl Fn() + 'static,
+) -> AnyElement {
     view()
-        .h(px(30.0))
+        .h(px(36.0))
         .px(px(8.0))
         .rounded(px(6.0))
-        .flex_row()
+        .flex_col()
         .items_center()
-        .gap(px(5.0))
+        .justify_center()
+        .gap(px(2.0))
         .focusable(true)
         .focus_visible(keyboard_focus)
         .role(AccessibilityRole::Button)
         .label(label)
-        .hover(|s| s.bg(hover()))
-        .on_press(move || state::go(target.clone()))
+        .hover(|s| {
+            s.bg(|| {
+                if home_hero_overlay() {
+                    alpha(0xffffff, 0.14)
+                } else {
+                    hover()
+                }
+            })
+        })
+        .on_press(on_press)
         .child(icon(icon_name, 14.5, move || {
-            if active.get() { accent() } else { muted() }
+            if active() {
+                accent()
+            } else if home_hero_overlay() {
+                alpha(0xffffff, 0.90)
+            } else {
+                muted()
+            }
         }))
+        .child(text(label).text_size(px(10.0)).text_color(move || {
+            if active() {
+                accent()
+            } else if home_hero_overlay() {
+                alpha(0xffffff, 0.90)
+            } else {
+                muted()
+            }
+        }))
+        .into_element()
+}
+
+fn topbar_brand() -> AnyElement {
+    view()
+        .w(px(sidebar_width() - 16.0))
+        .h_full()
+        .flex_row()
+        .items_center()
+        .gap(px(8.0))
+        .window_drag(true)
         .child(
-            text(label)
-                .text_size(px(12.0))
-                .text_color(move || if active.get() { accent() } else { muted() }),
+            view()
+                .size(px(22.0))
+                .rounded(px(6.0))
+                .bg_linear_to_br()
+                .gradient_from(badge_fill())
+                .gradient_to(accent())
+                .items_center()
+                .justify_center()
+                .child(
+                    text("M")
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgb(0xffffff)),
+                ),
+        )
+        .child(
+            text("MoonTVPlus")
+                .text_size(px(14.0))
+                .font_weight(FontWeight::BOLD)
+                .text_color(move || {
+                    if home_hero_overlay() {
+                        alpha(0xffffff, 0.96)
+                    } else {
+                        text_color()
+                    }
+                }),
         )
         .into_element()
 }
 
-fn topbar(search_ref: ElementRef) -> AnyElement {
+fn topbar(search_ref: ElementRef, appearance: Option<AppearanceMenu>) -> AnyElement {
     effect(move || {
         if state::ui().get().search_focus {
             search_ref.focus();
@@ -860,46 +1075,105 @@ fn topbar(search_ref: ElementRef) -> AnyElement {
     if crate::visual_preview::modern_shell() {
         let can_back =
             computed(|| !state::nav().get().stack.is_empty() || state::route() == Route::Discover);
+        let is_home_top = computed(home_hero_overlay);
         return view()
-            .h(px(topbar_height()))
-            .px(px(22.0))
+            .h(move || {
+                px(if is_home_top.get() {
+                    topbar_height() + 12.0
+                } else {
+                    topbar_height()
+                })
+            })
+            .pb(move || px(if is_home_top.get() { 12.0 } else { 0.0 }))
+            .px(px(16.0))
             .flex_row()
             .items_center()
-            .gap(px(12.0))
-            .border_b_1()
-            .border_b_color(sidebar_border())
-            .child(
-                view()
-                    .size(px(30.0))
-                    .rounded_full()
-                    .items_center()
-                    .justify_center()
-                    .focusable(true)
-                    .disabled(move || !can_back.get())
-                    .disabled_style(|s| s.opacity(0.35))
-                    .focus_visible(keyboard_focus)
-                    .role(AccessibilityRole::Button)
-                    .label("返回上一页".to_owned())
-                    .hover(|s| s.bg(hover()))
-                    .on_press(move || {
-                        if !state::nav().get().stack.is_empty() {
-                            state::back();
-                        } else if state::route() != Route::Home {
-                            state::go(Route::Home);
-                        }
-                    })
-                    .child(icon(Icon::ChevronLeft, 16.0, muted)),
+            .gap(px(10.0))
+            .transition_colors()
+            .duration(|| {
+                if crate::visual_preview::motion_enabled() {
+                    180.0_f32
+                } else {
+                    0.0_f32
+                }
+            })
+            .ease_out()
+            .style_when(
+                move || is_home_top.get(),
+                |s| {
+                    s.bg_linear_to_b()
+                        .gradient_from(alpha(0x0A0A0C, 0.78))
+                        .gradient_via(alpha(0x0A0A0C, 0.36))
+                        .gradient_to(alpha(0x0A0A0C, 0.0))
+                },
             )
+            .style_when(move || !is_home_top.get(), |s| s.bg(bg()))
+            .child(topbar_brand())
+            .child(when(
+                move || can_back.get(),
+                move || {
+                    view()
+                        .size(px(30.0))
+                        .rounded_full()
+                        .bg(move || {
+                            if is_home_top.get() {
+                                alpha(0xffffff, 0.14)
+                            } else {
+                                alpha(0x000000, 0.0)
+                            }
+                        })
+                        .items_center()
+                        .justify_center()
+                        .focusable(true)
+                        .focus_visible(keyboard_focus)
+                        .role(AccessibilityRole::Button)
+                        .label("返回上一页".to_owned())
+                        .hover(|s| s.bg(hover()))
+                        .on_press(move || {
+                            if !state::nav().get().stack.is_empty() {
+                                state::back();
+                            } else if state::route() != Route::Home {
+                                state::go(Route::Home);
+                            }
+                        })
+                        .child(icon(Icon::ChevronLeft, 16.0, move || {
+                            if is_home_top.get() {
+                                alpha(0xffffff, 0.90)
+                            } else {
+                                muted()
+                            }
+                        }))
+                },
+            ))
             .child(search_bar(search_ref))
-            .child(view().flex_1())
-            .child(topbar_quick_action(Icon::History, "追剧", Route::Following))
-            .child(topbar_quick_action(
+            .child(view().flex_1().h_full().window_drag(true))
+            .child(topbar_stack_action(
+                Icon::Play,
+                "追剧",
+                || state::route() == Route::Following,
+                || state::go(Route::Following),
+            ))
+            .child(topbar_stack_action(
+                Icon::History,
+                "历史",
+                || state::route() == Route::History,
+                || state::go(Route::History),
+            ))
+            .child(topbar_stack_action(
                 Icon::Bookmark,
                 "收藏",
-                Route::Favorites,
+                || state::route() == Route::Favorites,
+                || state::go(Route::Favorites),
             ))
-            .child(topbar_quick_action(Icon::Settings, "设置", Route::Settings))
+            .child(topbar_stack_action(
+                Icon::Settings,
+                "设置",
+                || global::<SettingsModalOpen>().get().0 || state::route() == Route::Settings,
+                open_settings_modal,
+            ))
+            .children(appearance.map(AppearanceMenu::trigger))
             .child(status_button())
+            .child(view().w(px(124.0)).flex_shrink_0())
             .into_element();
     }
     let route_label = computed(|| state::route().label());
@@ -961,12 +1235,7 @@ fn search_backdrop() -> AnyElement {
         }
         view()
             .absolute()
-            .top(px(topbar_height()
-                + if crate::visual_preview::modern_shell() {
-                    40.0
-                } else {
-                    0.0
-                }))
+            .top(px(topbar_height()))
             .left(px(0.0))
             .right(px(0.0))
             .bottom(px(0.0))
@@ -1030,7 +1299,7 @@ fn SearchPanel() -> impl IntoElement {
         let trial = crate::visual_preview::modern_shell();
         let panel = view()
             .absolute()
-            .top(px(topbar_height() + if trial { 40.0 } else { 0.0 }))
+            .top(px(topbar_height()))
             .w(px(if window().width.0 < 1180. { 350. } else { 410. }))
             .max_h(px(390.0))
             .p(px(12.0))
@@ -1047,10 +1316,10 @@ fn SearchPanel() -> impl IntoElement {
                 accent_border(0.3)
             });
         let panel = if trial {
-            let left_offset = if television_layout() {
+            let left_offset = if television_layout() || state::route() == Route::Discover {
                 64.0
             } else {
-                sidebar_width() + 64.0
+                sidebar_width() + 62.0
             };
             panel.left(px(left_offset))
         } else {
@@ -1271,12 +1540,28 @@ fn search_bar(search_ref: ElementRef) -> AnyElement {
         .items_center()
         .gap(px(if trial { 8.0 } else { 7.0 }))
         .rounded(px(if trial { 17.0 } else { 9.0 }))
-        .bg(if trial { raised() } else { surface() })
+        .bg(move || {
+            if trial {
+                if home_hero_overlay() {
+                    alpha(0xffffff, 0.15)
+                } else {
+                    raised()
+                }
+            } else {
+                surface()
+            }
+        })
         .border_1()
-        .border_color(if trial {
-            alpha(0x000000, 0.0)
-        } else {
-            border()
+        .border_color(move || {
+            if trial {
+                if home_hero_overlay() {
+                    alpha(0xffffff, 0.16)
+                } else {
+                    alpha(0x000000, 0.0)
+                }
+            } else {
+                border()
+            }
         })
         .focus_within(|s| {
             s.border_color(if crate::visual_preview::modern_shell() {
@@ -1285,7 +1570,13 @@ fn search_bar(search_ref: ElementRef) -> AnyElement {
                 accent_border(0.55)
             })
         })
-        .child(icon(Icon::Search, 15.0, faint))
+        .child(icon(Icon::Search, 15.0, move || {
+            if home_hero_overlay() {
+                alpha(0xffffff, 0.80)
+            } else {
+                faint()
+            }
+        }))
         .child(
             input()
                 .element_ref(&search_ref)
@@ -1294,13 +1585,25 @@ fn search_bar(search_ref: ElementRef) -> AnyElement {
                 .flex_1()
                 .h(px(30.0))
                 .bg(alpha(0x000000, 0.0))
-                .text_color(text_color())
+                .text_color(move || {
+                    if home_hero_overlay() {
+                        alpha(0xffffff, 0.96)
+                    } else {
+                        text_color()
+                    }
+                })
                 .placeholder(if trial {
                     "搜索片名、演员或片源 (Ctrl+K)"
                 } else {
                     "搜索片名、类型或片源  ·  Ctrl+K"
                 })
-                .placeholder_color(|| color(faint()))
+                .placeholder_color(|| {
+                    if home_hero_overlay() {
+                        color(alpha(0xffffff, 0.68))
+                    } else {
+                        color(faint())
+                    }
+                })
                 .text_size(px(12.5))
                 .value(move || search.get().draft)
                 .on_focus(move || {
@@ -1334,7 +1637,13 @@ fn search_bar(search_ref: ElementRef) -> AnyElement {
                 .flex_row()
                 .items_center()
                 .gap(px(8.0))
-                .child(view().w(px(1.0)).h(px(13.0)).bg(border()))
+                .child(view().w(px(1.0)).h(px(13.0)).bg(move || {
+                    if home_hero_overlay() {
+                        alpha(0xffffff, 0.25)
+                    } else {
+                        border()
+                    }
+                }))
                 .child(
                     view()
                         .h(px(24.0))
@@ -1346,7 +1655,15 @@ fn search_bar(search_ref: ElementRef) -> AnyElement {
                         .focus_visible(keyboard_focus)
                         .role(AccessibilityRole::Button)
                         .label("打开片库筛选".to_owned())
-                        .hover(|s| s.bg(hover()))
+                        .hover(|s| {
+                            s.bg(|| {
+                                if home_hero_overlay() {
+                                    alpha(0xffffff, 0.14)
+                                } else {
+                                    hover()
+                                }
+                            })
+                        })
                         .on_press(move || {
                             state::close_search_panel();
                             state::open_discover();
@@ -1358,6 +1675,8 @@ fn search_bar(search_ref: ElementRef) -> AnyElement {
                                 .text_color(move || {
                                     if state::route() == Route::Discover {
                                         accent()
+                                    } else if home_hero_overlay() {
+                                        alpha(0xffffff, 0.90)
                                     } else {
                                         muted()
                                     }
@@ -1372,15 +1691,31 @@ fn status_button() -> AnyElement {
     let session = state::session();
     let trial = crate::visual_preview::modern_shell();
     view()
-        .h(px(30.0))
+        .h(px(32.0))
         .px(px(if trial { 12.0 } else { 10.0 }))
         .rounded_full()
-        .bg(if trial { raised() } else { surface() })
+        .bg(move || {
+            if trial {
+                if home_hero_overlay() {
+                    alpha(0xffffff, 0.15)
+                } else {
+                    raised()
+                }
+            } else {
+                surface()
+            }
+        })
         .border_1()
-        .border_color(if trial {
-            alpha(0x000000, 0.0)
-        } else {
-            border()
+        .border_color(move || {
+            if trial {
+                if home_hero_overlay() {
+                    alpha(0xffffff, 0.20)
+                } else {
+                    alpha(0x000000, 0.0)
+                }
+            } else {
+                border()
+            }
         })
         .flex_row()
         .items_center()
@@ -1389,7 +1724,15 @@ fn status_button() -> AnyElement {
         .focus_visible(keyboard_focus)
         .role(AccessibilityRole::Button)
         .label("连接状态".to_owned())
-        .hover(|s| s.bg(hover()))
+        .hover(|s| {
+            s.bg(|| {
+                if home_hero_overlay() {
+                    alpha(0xffffff, 0.25)
+                } else {
+                    hover()
+                }
+            })
+        })
         .on_press(move || {
             if session.get_untracked().guest() {
                 state::open_guest_login();
@@ -1428,7 +1771,17 @@ fn status_button() -> AnyElement {
             })
             .text_size(px(11.0))
             .font_weight(FontWeight::MEDIUM)
-            .text_color(if trial { text_color() } else { muted() }),
+            .text_color(move || {
+                if trial {
+                    if home_hero_overlay() {
+                        alpha(0xffffff, 0.96)
+                    } else {
+                        text_color()
+                    }
+                } else {
+                    muted()
+                }
+            }),
         )
         .into_element()
 }

@@ -170,6 +170,7 @@ function handleAuthFailure(
 
 // 判断是否需要跳过认证的路径
 function shouldSkipAuth(pathname: string): boolean {
+  if (pathname === '/downloads/windows') return true;
   const skipPaths = [
     '/_next',
     '/favicon.ico',

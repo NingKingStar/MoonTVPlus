@@ -53,6 +53,8 @@ pub mod chat_page;
 pub mod editorial;
 #[path = "home_cache.rs"]
 mod home_cache;
+#[path = "home_curation.rs"]
+pub mod home_curation;
 #[path = "home_shelves.rs"]
 mod home_shelves;
 #[path = "live_page.rs"]
@@ -81,7 +83,12 @@ const PAGE_PAD: f32 = 26.0;
 fn page_scroll(body: impl IntoElement) -> AnyElement {
     #[derive(Clone, Default)]
     struct DiscoverOffset(f32);
-    let remember = state::route() == state::Route::Discover;
+    let route = state::route();
+    let remember = route == state::Route::Discover;
+    let home_immersive = crate::visual_preview::modern_shell() && route == state::Route::Home;
+    if !home_immersive {
+        super::shell::set_home_scrolled(false);
+    }
     let offset = global::<DiscoverOffset>();
     let initial_y = if remember {
         offset.get_untracked().0
@@ -94,19 +101,29 @@ fn page_scroll(body: impl IntoElement) -> AnyElement {
     });
     scroll()
         .element_ref(&scroll_ref)
+        .test_id("page-scroll")
         .on_scroll(move |e: &nsh_core::element::ScrollEvent| {
             if remember {
                 offset.set(DiscoverOffset(e.offset.y.0));
             }
+            if home_immersive {
+                super::shell::set_home_scrolled(e.offset.y.0 > 18.0);
+            }
         })
         .flex_1()
-        .child(
+        .child(if home_immersive {
+            view()
+                .pb(px(36.0))
+                .gap(px(24.0))
+                .max_w(px(1600.0))
+                .child(body)
+        } else {
             view()
                 .p(px(PAGE_PAD))
                 .gap(px(24.0))
                 .max_w(px(1520.0))
-                .child(body),
-        )
+                .child(body)
+        })
         .into_element()
 }
 
@@ -148,7 +165,9 @@ fn page_head(
 
 fn columns(min_width: f32, max: u16) -> Memo<u16> {
     computed(move || {
-        let sb = if super::shell::television_layout() {
+        let sb = if super::shell::television_layout()
+            || (crate::visual_preview::modern_shell() && state::route() == Route::Discover)
+        {
             0.0
         } else {
             sidebar_width()
@@ -244,11 +263,7 @@ pub fn connect_page() -> AnyElement {
                             .text_color(text_color()),
                     )
                     .child(
-                        text(if crate::visual_preview::official() {
-                            "使用 MoonTVPlus 实例账号登录，在桌面搜索并播放授权片源。"
-                        } else {
-                            "连接你的 MoonTVPlus 实例，或先用受控演示片源体验原生播放。界面、播放与记录都在这台电脑上，不依赖网页主界面。"
-                        }.to_owned())
+                        text("使用 MoonTVPlus 实例账号登录，在桌面搜索并播放授权片源。".to_owned())
                             .text_size(px(13.0))
                             .text_color(muted())
                             .line_height(nsh_core::LineHeight::Multiple(1.65))
@@ -263,9 +278,12 @@ pub fn connect_page() -> AnyElement {
                     .border_1()
                     .border_color(danger_border(0.3))
                     .child(
-                        text("上一次会话已过期。重新登录后会回到同一实例与账号的本机记录。".to_owned())
-                            .text_size(px(12.0))
-                            .text_color(danger()),
+                        text(
+                            "上一次会话已过期。重新登录后会回到同一实例与账号的本机记录。"
+                                .to_owned(),
+                        )
+                        .text_size(px(12.0))
+                        .text_color(danger()),
                     )
             }))
             .child(dynamic(|| {
@@ -288,7 +306,11 @@ pub fn connect_page() -> AnyElement {
                         )
                         .child(
                             view()
-                                .w(px(if crate::visual_preview::modern_shell() { 340.0 } else { 320.0 }))
+                                .w(px(if crate::visual_preview::modern_shell() {
+                                    340.0
+                                } else {
+                                    320.0
+                                }))
                                 .flex_shrink_0()
                                 .child(demo_card()),
                         )
@@ -301,8 +323,7 @@ pub fn connect_page() -> AnyElement {
                         .child(demo_card())
                         .into_element()
                 }
-            }))
-,
+            })),
     )
 }
 
@@ -830,12 +851,18 @@ pub fn home_page() -> AnyElement {
         return page_scroll(
             view()
                 .gap(px(20.))
-                .children(crate::visual_preview::official().then(|| empty_state(
-                    Icon::Search,
-                    "登录后查看授权片源",
-                    "未登录时仅显示实例已公开的目录。公开目录没有你要找的作品时，可登录后继续搜索。",
-                    Some(button("登录 MoonTVPlus", Btn::Primary, state::open_guest_login)),
-                )))
+                .children(crate::visual_preview::official().then(|| {
+                    empty_state(
+                        Icon::Search,
+                        "登录后查看授权片源",
+                        "未找到公开作品时，可登录后继续搜索。",
+                        Some(button(
+                            "登录 MoonTVPlus",
+                            Btn::Primary,
+                            state::open_guest_login,
+                        )),
+                    )
+                }))
                 .child(catalog_pages::home_focus())
                 .child(catalog_pages::poster_library()),
         );
@@ -850,40 +877,51 @@ pub fn home_page() -> AnyElement {
         let works = if demo_mode { demo::works() } else { Vec::new() };
         if trial && demo_mode && !works.is_empty() {
             let active_i = hero_idx.get().min(works.len().saturating_sub(1));
+            let left_pad = if super::shell::television_layout() {
+                PAGE_PAD
+            } else {
+                sidebar_width() + PAGE_PAD
+            };
             return view()
-                .gap(px(26.0))
+                .gap(px(24.0))
                 .child(catalog_pages::focus(&works, active_i, hero_idx))
-                .child(trial_landscape_section(&works))
-                .child(continue_section(
-                    entries,
-                    !library.get().progress.is_empty(),
-                ))
-                .children((!favorites.is_empty()).then(|| {
-                    view()
-                        .gap(px(12.0))
-                        .child(section_header(
-                            "我的收藏".to_owned(),
-                            None,
-                            Some(button("查看全部", Btn::Ghost, || {
-                                state::go(Route::Favorites)
-                            })),
-                        ))
-                        .child(works_grid(
-                            favorites.iter().take(5).map(work_from_favorite).collect(),
-                            195.0,
-                            5,
-                            false,
-                        ))
-                }))
                 .child(
                     view()
-                        .gap(px(12.0))
-                        .child(section_header(
-                            "片库".to_owned(),
-                            None,
-                            Some(button("打开筛选", Btn::Ghost, state::open_discover)),
+                        .pl(px(left_pad))
+                        .pr(px(PAGE_PAD))
+                        .gap(px(24.0))
+                        .child(trial_landscape_section(&works))
+                        .child(continue_section(
+                            entries,
+                            !library.get().progress.is_empty(),
                         ))
-                        .child(works_grid(works, 180.0, 6, false)),
+                        .children((!favorites.is_empty()).then(|| {
+                            view()
+                                .gap(px(12.0))
+                                .child(section_header(
+                                    "我的收藏".to_owned(),
+                                    None,
+                                    Some(button("查看全部", Btn::Ghost, || {
+                                        state::go(Route::Favorites)
+                                    })),
+                                ))
+                                .child(works_grid(
+                                    favorites.iter().take(5).map(work_from_favorite).collect(),
+                                    195.0,
+                                    5,
+                                    false,
+                                ))
+                        }))
+                        .child(
+                            view()
+                                .gap(px(12.0))
+                                .child(section_header(
+                                    "片库".to_owned(),
+                                    None,
+                                    Some(button("打开筛选", Btn::Ghost, state::open_discover)),
+                                ))
+                                .child(works_grid(works, 180.0, 5, false)),
+                        ),
                 )
                 .into_element();
         }
@@ -1048,20 +1086,138 @@ pub fn home_page() -> AnyElement {
 
 fn trial_landscape_section(works: &[Work]) -> AnyElement {
     let cols = columns(270.0, 4);
-    let cards: Vec<Work> = works.iter().take(4).cloned().collect();
+    let all_cards: Vec<Work> = works.to_vec();
+    let tab = signal(0_usize);
+    let offset = signal(0_usize);
+    let tabs: [(&'static str, &'static str); 5] = [
+        ("全部", "all"),
+        ("电视剧", "tv"),
+        ("综艺", "show"),
+        ("电影", "movie"),
+        ("动漫", "anime"),
+    ];
     view()
         .gap(px(14.0))
-        .child(section_header(
-            "频道推荐".to_owned(),
-            None,
-            Some(button("片库筛选", Btn::Ghost, state::open_discover)),
-        ))
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(12.0))
+                .child(
+                    view()
+                        .flex_row()
+                        .flex_1()
+                        .items_center()
+                        .gap(px(14.0))
+                        .child(
+                            text("重磅热播")
+                                .text_size(px(18.0))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(text_color()),
+                        )
+                        .child(view().w(px(1.0)).h(px(13.0)).bg(border()))
+                        .children(tabs.into_iter().enumerate().map(|(idx, (label, _))| {
+                            let active = move || tab.get() == idx;
+                            view()
+                                .py(px(2.0))
+                                .px(px(2.0))
+                                .focusable(true)
+                                .focus_visible(keyboard_focus)
+                                .role(AccessibilityRole::Tab)
+                                .label(label)
+                                .accessibility_state(move || AccessibilityState {
+                                    selected: active(),
+                                    ..Default::default()
+                                })
+                                .hover(|s| s.opacity(0.9))
+                                .on_press(move || {
+                                    tab.set(idx);
+                                    offset.set(0);
+                                })
+                                .child(
+                                    text(label)
+                                        .text_size(px(13.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(
+                                            move || {
+                                                if active() { accent() } else { muted() }
+                                            },
+                                        ),
+                                )
+                                .into_element()
+                        })),
+                )
+                .child(
+                    view()
+                        .h(px(26.0))
+                        .px(px(8.0))
+                        .rounded(px(6.0))
+                        .flex_row()
+                        .items_center()
+                        .gap(px(5.0))
+                        .focusable(true)
+                        .focus_visible(keyboard_focus)
+                        .role(AccessibilityRole::Button)
+                        .label("换一换".to_owned())
+                        .hover(|s| s.bg(hover()))
+                        .on_press(move || offset.update(|v| *v += 4))
+                        .child(
+                            view()
+                                .rotate(move || {
+                                    nsh_core::geometry::Radians(
+                                        (offset.get() as f32) * std::f32::consts::PI,
+                                    )
+                                })
+                                .transition_transform()
+                                .duration(|| {
+                                    if crate::visual_preview::motion_enabled() {
+                                        260.0_f32
+                                    } else {
+                                        0.0_f32
+                                    }
+                                })
+                                .ease_out()
+                                .child(icon(Icon::Refresh, 12.5, muted)),
+                        )
+                        .child(text("换一换").text_size(px(12.0)).text_color(muted())),
+                ),
+        )
         .child(dynamic(move || {
+            let kind_key = tabs[tab.get().min(tabs.len() - 1)].1;
+            let dir = catalog_pages::directory();
+            let mut filtered: Vec<Work> = if kind_key == "all" {
+                all_cards.clone()
+            } else if let Some(rows) = dir.by_kind.get(kind_key).filter(|r| !r.is_empty()) {
+                rows.clone()
+            } else {
+                let genre_hint = match kind_key {
+                    "tv" => "剧",
+                    "show" => "综",
+                    "movie" => "影",
+                    "anime" => "动",
+                    _ => "",
+                };
+                all_cards
+                    .iter()
+                    .filter(|w| w.genres.iter().any(|g| g.contains(genre_hint)))
+                    .cloned()
+                    .collect()
+            };
+            if filtered.is_empty() {
+                filtered = all_cards.clone();
+            }
+            home_curation::warm_backdrops(&filtered);
+            let len = filtered.len().max(1);
+            let start = offset.get() % len;
+            let shown: Vec<Work> = (0..filtered.len().min(4))
+                .map(|i| filtered[(start + i) % len].clone())
+                .collect();
             view()
                 .grid()
                 .grid_cols(cols.get())
                 .gap(px(16.0))
-                .children(cards.iter().map(trial_landscape_card))
+                .children(shown.iter().map(trial_landscape_card))
                 .into_element()
         }))
         .into_element()
@@ -1083,6 +1239,7 @@ fn trial_landscape_card(work: &Work) -> AnyElement {
         .filter(|d| !d.is_empty())
         .unwrap_or_else(|| work.genres.join(" · "));
 
+    let card_hovered = signal(false);
     view()
         .gap(px(7.0))
         .rounded(px(9.0))
@@ -1090,8 +1247,8 @@ fn trial_landscape_card(work: &Work) -> AnyElement {
         .focus_visible(keyboard_focus)
         .role(AccessibilityRole::Button)
         .label(work.title.clone())
-        .hover(|s| s.opacity(0.92))
-        .active(|s| s.opacity(0.82))
+        .on_mouse_enter(move |_: &MouseEvent| card_hovered.set(true))
+        .on_mouse_leave(move |_: &MouseEvent| card_hovered.set(false))
         .on_press(move || state::open_detail(open.clone(), None))
         .child(
             view()
@@ -1148,7 +1305,13 @@ fn trial_landscape_card(work: &Work) -> AnyElement {
                     text(work.title.clone())
                         .text_size(px(14.0))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(text_color())
+                        .text_color(move || {
+                            if card_hovered.get() {
+                                accent()
+                            } else {
+                                text_color()
+                            }
+                        })
                         .number_of_lines(1),
                 )
                 .child(
@@ -1279,7 +1442,7 @@ fn not_connected_home() -> AnyElement {
                         .flex_row()
                         .gap(px(9.0))
                         .child(button("连接实例".to_owned(), Btn::Primary, || state::go(Route::Connect)))
-                        .child(button("进入演示".to_owned(), Btn::Secondary, state::enter_demo)),
+                        .children((!crate::visual_preview::official()).then(|| button("进入演示".to_owned(), Btn::Secondary, state::enter_demo))),
                 ),
         )
         .child(
@@ -3168,6 +3331,7 @@ pub fn discover_page() -> AnyElement {
     let session = state::session();
     let demo_mode = session.get().demo();
     if crate::visual_preview::modern_shell() {
+        let expanded = signal(false);
         return page_scroll(
             view()
                 .gap(px(18.0))
@@ -3183,7 +3347,7 @@ pub fn discover_page() -> AnyElement {
                                 .items_center()
                                 .gap(px(12.0))
                                 .child(
-                                    text("片库筛选")
+                                    text("筛选")
                                         .text_size(px(20.0))
                                         .font_weight(FontWeight::BOLD)
                                         .text_color(text_color()),
@@ -3234,7 +3398,7 @@ pub fn discover_page() -> AnyElement {
                                 ),
                         ),
                 )
-                .child(dynamic(trial_filter_matrix))
+                .child(dynamic(move || trial_filter_matrix(expanded)))
                 .child(dynamic(move || discover_body(demo_mode)))
                 .into_element(),
         );
@@ -3275,10 +3439,9 @@ fn trial_text_opt(
 ) -> AnyElement {
     let label = label.into();
     view()
-        .py(px(3.0))
-        .px(px(6.0))
-        .rounded(px(5.0))
-        .style_when(move || active, |s| s.bg(accent_tint()))
+        .py(px(2.0))
+        .px(px(4.0))
+        .rounded(px(4.0))
         .focusable(true)
         .focus_visible(keyboard_focus)
         .role(role)
@@ -3287,7 +3450,7 @@ fn trial_text_opt(
             selected: active,
             ..Default::default()
         })
-        .hover(|s| s.bg(hover()))
+        .hover(|s| s.opacity(0.88))
         .on_press(on_press)
         .child(
             text(label)
@@ -3306,13 +3469,13 @@ fn trial_filter_row(title: &'static str, items: Vec<AnyElement>) -> AnyElement {
     view()
         .flex_row()
         .items_start()
-        .gap(px(10.))
+        .gap(px(12.))
         .child(
             text(title)
-                .w(px(44.))
+                .w(px(38.))
                 .flex_shrink_0()
-                .pt(px(3.))
-                .text_size(px(12.))
+                .pt(px(2.))
+                .text_size(px(13.))
                 .text_color(faint()),
         )
         .child(
@@ -3321,13 +3484,13 @@ fn trial_filter_row(title: &'static str, items: Vec<AnyElement>) -> AnyElement {
                 .min_w(px(0.))
                 .flex_row()
                 .flex_wrap()
-                .gap(px(7.))
+                .gap(px(14.))
                 .children(items),
         )
         .into_element()
 }
 
-fn trial_filter_matrix() -> AnyElement {
+fn trial_filter_matrix(expanded: Signal<bool>) -> AnyElement {
     let state_now = state::discover_state().get();
     let kind = state_now.kind;
     let channel_row = trial_filter_row(
@@ -3461,13 +3624,81 @@ fn trial_filter_matrix() -> AnyElement {
         }
     }
 
+    let collapsible = rows.len() > 4;
+    let is_expanded = expanded.get();
+    let hidden_active_count = if collapsible && !is_expanded {
+        [
+            ("type", state_now.filters.type_sel.as_str()),
+            ("label", state_now.filters.label.as_str()),
+            ("region", state_now.filters.region.as_str()),
+            ("year", state_now.filters.year.as_str()),
+            ("platform", state_now.filters.platform.as_str()),
+            ("sort", state_now.filters.sort.as_str()),
+        ]
+        .into_iter()
+        .filter(|(k, v)| !v.is_empty() && *v != "全部" && !(*k == "sort" && *v == "T"))
+        .count()
+    } else {
+        0
+    };
+    let visible_rows = if collapsible && !is_expanded {
+        rows.into_iter().take(4).collect()
+    } else {
+        rows
+    };
+
     view()
-        .py(px(6.0))
-        .gap(px(11.0))
-        .border_b_1()
-        .border_b_color(line())
-        .pb(px(16.0))
-        .children(rows)
+        .py(px(4.0))
+        .gap(px(12.0))
+        .pb(px(12.0))
+        .children(visible_rows)
+        .children(collapsible.then(|| {
+            view().w_full().items_center().pt(px(2.0)).child(
+                view()
+                    .h(px(26.0))
+                    .px(px(12.0))
+                    .rounded(px(6.0))
+                    .flex_row()
+                    .items_center()
+                    .gap(px(4.0))
+                    .focusable(true)
+                    .focus_visible(keyboard_focus)
+                    .role(AccessibilityRole::Button)
+                    .label(if is_expanded {
+                        "收起筛选项"
+                    } else {
+                        "展开更多筛选项"
+                    })
+                    .hover(|s| s.bg(hover()))
+                    .on_press(move || expanded.set(!is_expanded))
+                    .child(
+                        text(if is_expanded {
+                            "收起".to_owned()
+                        } else if hidden_active_count > 0 {
+                            format!("展开 (已选 {hidden_active_count} 项)")
+                        } else {
+                            "展开".to_owned()
+                        })
+                        .text_size(px(12.5))
+                        .text_color(
+                            if hidden_active_count > 0 && !is_expanded {
+                                accent()
+                            } else {
+                                muted()
+                            },
+                        ),
+                    )
+                    .child(icon(
+                        if is_expanded {
+                            Icon::ChevronUp
+                        } else {
+                            Icon::ChevronDown
+                        },
+                        13.0,
+                        muted,
+                    )),
+            )
+        }))
         .into_element()
 }
 
@@ -3847,11 +4078,17 @@ fn discover_body(demo_mode: bool) -> AnyElement {
             )),
         );
     }
+    let session_now = state::session().get_untracked();
+    crate::catalog_channels::prefetch_posters(
+        &session_now.base,
+        &state::settings().get_untracked().channels,
+        state_now.items.iter().map(|it| it.poster.as_str()),
+    );
+    let show_notice =
+        !state_now.notice.is_empty() && !(crate::visual_preview::modern_shell() && demo_mode);
     view()
         .gap(px(12.0))
-        .children(
-            (!state_now.notice.is_empty()).then(|| notice_banner_text(&state_now.notice, false)),
-        )
+        .children(show_notice.then(|| notice_banner_text(&state_now.notice, false)))
         .child(discover_grid(state_now.items.clone()))
         .children((state_now.phase == LoadPhase::Error).then(|| {
             button(
@@ -3903,7 +4140,7 @@ fn discover_body(demo_mode: bool) -> AnyElement {
 fn discover_grid(items: Vec<Item>) -> AnyElement {
     let trial = crate::visual_preview::modern_shell();
     let count = if trial {
-        columns(196.0, 5)
+        computed(|| if window().width.0 < 1050.0 { 4 } else { 5 })
     } else {
         columns(180.0, 8)
     };
@@ -3911,7 +4148,7 @@ fn discover_grid(items: Vec<Item>) -> AnyElement {
         view()
             .grid()
             .grid_cols(count.get())
-            .gap(px(if trial { 22.0 } else { 14.0 }))
+            .gap(px(if trial { 26.0 } else { 14.0 }))
             .children(items.iter().map(discover_card))
             .into_element()
     })
@@ -3946,8 +4183,8 @@ fn discover_card(item: &Item) -> AnyElement {
         .focus_visible(keyboard_focus)
         .role(AccessibilityRole::Button)
         .label(format!("{}，{}，去搜索片源", item.title, meta))
-        .hover(|s| s.bg(hover()))
-        .active(|s| s.bg(selected()))
+        .hover(move |s| if trial { s } else { s.bg(hover()) })
+        .active(|s| s.opacity(0.85))
         .on_press(move || state::discover_open_item(&open))
         .child(
             view()
@@ -4058,11 +4295,17 @@ fn daily_body(demo_mode: bool, state_now: &DiscoverState) -> AnyElement {
         .iter()
         .find(|day| day.en == state_now.weekday);
     let items = selected.map(|day| day.items.clone()).unwrap_or_default();
+    let session_now = state::session().get_untracked();
+    crate::catalog_channels::prefetch_posters(
+        &session_now.base,
+        &state::settings().get_untracked().channels,
+        state_now.items.iter().map(|it| it.poster.as_str()),
+    );
+    let show_notice =
+        !state_now.notice.is_empty() && !(crate::visual_preview::modern_shell() && demo_mode);
     view()
         .gap(px(12.0))
-        .children(
-            (!state_now.notice.is_empty()).then(|| notice_banner_text(&state_now.notice, false)),
-        )
+        .children(show_notice.then(|| notice_banner_text(&state_now.notice, false)))
         .child(view().flex_row().flex_wrap().gap(px(5.0)).children(
             discover::weekday_order().into_iter().map(|en| {
                 let active = state_now.weekday == en;
@@ -5634,185 +5877,259 @@ pub fn settings_page() -> AnyElement {
     dynamic(move || settings_body(active_tab))
 }
 
+pub(super) fn settings_modal_dialog() -> AnyElement {
+    on_key_with(
+        "escape",
+        nsh_core::element::KeyOptions {
+            when: nsh_core::keymap::When::Always,
+            ..Default::default()
+        },
+        |_| super::shell::close_settings_modal(),
+    );
+    let active_tab = signal(0_usize);
+    let animate = crate::visual_preview::motion_enabled();
+    let revealed = signal(!animate);
+    if animate {
+        set_timeout(std::time::Duration::from_millis(16), move || {
+            revealed.set(true)
+        });
+    }
+    nsh_core::element::modal()
+        .role(AccessibilityRole::Dialog)
+        .label("设置")
+        .on_cancel(super::shell::close_settings_modal)
+        .child(
+            view()
+                .size_full()
+                .relative()
+                .items_center()
+                .justify_center()
+                .p(px(24.0))
+                .child(
+                    view()
+                        .absolute()
+                        .inset_0()
+                        .bg(alpha(0x000000, 0.56))
+                        .opacity(move || if revealed.get() { 1.0_f32 } else { 0.0_f32 })
+                        .transition_opacity()
+                        .duration(|| {
+                            if crate::visual_preview::motion_enabled() {
+                                150.0_f32
+                            } else {
+                                0.0_f32
+                            }
+                        })
+                        .ease_out()
+                        .on_press(super::shell::close_settings_modal),
+                )
+                .child(
+                    view()
+                        .w_full()
+                        .max_w(px(760.0))
+                        .opacity(move || if revealed.get() { 1.0_f32 } else { 0.0_f32 })
+                        .scale(move || if revealed.get() { 1.0_f32 } else { 0.96_f32 })
+                        .transition_all()
+                        .duration(|| {
+                            if crate::visual_preview::motion_enabled() {
+                                160.0_f32
+                            } else {
+                                0.0_f32
+                            }
+                        })
+                        .ease_out()
+                        .child(dynamic(move || settings_dialog_card(active_tab, true))),
+                ),
+        )
+        .into_element()
+}
+
+fn settings_dialog_card(active_tab: Signal<usize>, is_modal: bool) -> AnyElement {
+    let session = state::session();
+    let library = state::library();
+    let demo_mode = session.get().demo();
+    let tab_now = active_tab.get();
+    let nav_bg = rail_panel();
+    let tabs: [(usize, &'static str); 5] = [
+        (0, "实例与账号"),
+        (1, "播放设置"),
+        (2, "本机数据"),
+        (4, "首页内容"),
+        (3, "关于与快捷键"),
+    ];
+    let close_action = move || {
+        if is_modal {
+            super::shell::close_settings_modal();
+        } else if !state::nav().get().stack.is_empty() {
+            state::back();
+        } else {
+            state::go(Route::Home);
+        }
+    };
+    view()
+        .w_full()
+        .max_w(px(760.0))
+        .rounded(px(10.0))
+        .overflow_hidden()
+        .bg(if is_modal { bg() } else { surface() })
+        .border_1()
+        .border_color(border())
+        .child(
+            view()
+                .h(px(46.0))
+                .px(px(18.0))
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .border_b_1()
+                .border_b_color(line())
+                .child(
+                    text("设置")
+                        .text_size(px(15.0))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(text_color()),
+                )
+                .child(
+                    view()
+                        .size(px(28.0))
+                        .rounded(px(6.0))
+                        .items_center()
+                        .justify_center()
+                        .focusable(true)
+                        .focus_visible(keyboard_focus)
+                        .role(AccessibilityRole::Button)
+                        .label("关闭设置".to_owned())
+                        .hover(|s| s.bg(hover()))
+                        .on_press(close_action)
+                        .child(icon(Icon::Close, 14.0, muted)),
+                ),
+        )
+        .child(
+            view()
+                .flex_row()
+                .h(px(440.0))
+                .child(
+                    view()
+                        .w(px(142.0))
+                        .flex_shrink_0()
+                        .py(px(10.0))
+                        .bg(nav_bg)
+                        .border_r_1()
+                        .border_r_color(line())
+                        .gap(px(2.0))
+                        .children(tabs.into_iter().map(|(idx, label)| {
+                            let selected = tab_now == idx;
+                            view()
+                                .h(px(40.0))
+                                .px(px(18.0))
+                                .flex_row()
+                                .items_center()
+                                .bg(if selected {
+                                    badge_fill()
+                                } else {
+                                    alpha(0x000000, 0.0)
+                                })
+                                .focusable(true)
+                                .focus_visible(keyboard_focus)
+                                .role(AccessibilityRole::Tab)
+                                .label(label)
+                                .accessibility_state(AccessibilityState {
+                                    selected,
+                                    ..Default::default()
+                                })
+                                .hover(move |s| if selected { s } else { s.bg(hover()) })
+                                .on_press(move || active_tab.set(idx))
+                                .child(
+                                    text(label)
+                                        .text_size(px(13.0))
+                                        .font_weight(if selected {
+                                            FontWeight::SEMIBOLD
+                                        } else {
+                                            FontWeight::NORMAL
+                                        })
+                                        .text_color(if selected {
+                                            rgb(0xffffff).into()
+                                        } else {
+                                            text_color()
+                                        }),
+                                )
+                                .into_element()
+                        })),
+                )
+                .child(
+                    scroll().flex_1().child(
+                        view()
+                            .p(px(20.0))
+                            .gap(px(14.0))
+                            .child(match tab_now {
+                                0 => connection_section(),
+                                1 => playback_section(),
+                                2 => view()
+                                    .gap(px(12.0))
+                                    .child(data_section())
+                                    .child(channel_settings::panel())
+                                    .child(settings_cloud::panel())
+                                    .into_element(),
+                                4 => home_shelves::preferences(),
+                                _ => about_section(),
+                            })
+                            .children(demo_mode.then(|| {
+                                view()
+                                    .p(px(10.0))
+                                    .rounded(px(8.0))
+                                    .bg(demo_tint())
+                                    .child(
+                                        text("演示模式正在使用本机独立资料；“退出演示”不会删除片单与历史。".to_owned())
+                                            .text_size(px(11.0))
+                                            .text_color(accent()),
+                                    )
+                            })),
+                    ),
+                ),
+        )
+        .child(
+            view()
+                .h(px(48.0))
+                .px(px(18.0))
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .border_t_1()
+                .border_t_color(line())
+                .child(
+                    text(format!(
+                        "版本 {} · 资料 {} · 收藏 {} · 历史 {} · 共 {} 份资料",
+                        env!("CARGO_PKG_VERSION"),
+                        session.get().profile,
+                        library.get().favorites.len(),
+                        library.get().progress.len(),
+                        state::profile_count()
+                    ))
+                    .text_size(px(11.0))
+                    .text_color(faint())
+                    .number_of_lines(1),
+                )
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(button("完成", Btn::Primary, close_action)),
+                ),
+        )
+        .into_element()
+}
+
 fn settings_body(active_tab: Signal<usize>) -> AnyElement {
     let session = state::session();
     let library = state::library();
     let demo_mode = session.get().demo();
     if crate::visual_preview::modern_shell() {
-        let tab_now = active_tab.get();
-        let nav_bg = rail_panel();
-        let tabs: [(usize, &'static str); 5] = [
-            (0, "实例与账号"),
-            (1, "播放设置"),
-            (2, "本机数据"),
-            (4, "首页内容"),
-            (3, "关于与快捷键"),
-        ];
         return page_scroll(
             view()
                 .w_full()
                 .items_center()
                 .py(px(8.0))
-                .child(
-                    view()
-                        .w_full()
-                        .max_w(px(990.0))
-                        .rounded(px(10.0))
-                        .overflow_hidden()
-                        .bg(surface())
-                        .border_1()
-                        .border_color(border())
-                        .child(
-                            view()
-                                .h(px(46.0))
-                                .px(px(18.0))
-                                .flex_row()
-                                .items_center()
-                                .justify_between()
-                                .border_b_1()
-                                .border_b_color(line())
-                                .child(
-                                    text("设置")
-                                        .text_size(px(15.0))
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(text_color()),
-                                )
-                                .child(
-                                    view()
-                                        .size(px(28.0))
-                                        .rounded(px(6.0))
-                                        .items_center()
-                                        .justify_center()
-                                        .focusable(true)
-                                        .focus_visible(keyboard_focus)
-                                        .role(AccessibilityRole::Button)
-                                        .label("关闭设置返回上一页".to_owned())
-                                        .hover(|s| s.bg(hover()))
-                                        .on_press(|| {
-                                            if !state::nav().get().stack.is_empty() {
-                                                state::back();
-                                            } else {
-                                                state::go(Route::Home);
-                                            }
-                                        })
-                                        .child(icon(Icon::Close, 14.0, muted)),
-                                ),
-                        )
-                        .child(
-                            view()
-                                .flex_row()
-                                .min_h(px(420.0))
-                                .child(
-                                    view()
-                                        .w(px(142.0))
-                                        .flex_shrink_0()
-                                        .py(px(10.0))
-                                        .bg(nav_bg)
-                                        .border_r_1()
-                                        .border_r_color(line())
-                                        .gap(px(2.0))
-                                        .children(tabs.into_iter().map(|(idx, label)| {
-                                            let selected = tab_now == idx;
-                                            view()
-                                                .h(px(40.0))
-                                                .px(px(18.0))
-                                                .flex_row()
-                                                .items_center()
-                                                .bg(if selected {
-                                                    badge_fill()
-                                                } else {
-                                                    alpha(0x000000, 0.0)
-                                                })
-                                                .focusable(true)
-                                                .focus_visible(keyboard_focus)
-                                                .role(AccessibilityRole::Tab)
-                                                .label(label)
-                                                .accessibility_state(AccessibilityState {
-                                                    selected,
-                                                    ..Default::default()
-                                                })
-                                                .hover(move |s| {
-                                                    if selected {
-                                                        s
-                                                    } else {
-                                                        s.bg(hover())
-                                                    }
-                                                })
-                                                .on_press(move || active_tab.set(idx))
-                                                .child(
-                                                    text(label)
-                                                        .text_size(px(13.0))
-                                                        .font_weight(if selected {
-                                                            FontWeight::SEMIBOLD
-                                                        } else {
-                                                            FontWeight::NORMAL
-                                                        })
-                                                        .text_color(if selected {
-                                                            rgb(0xffffff).into()
-                                                        } else {
-                                                            text_color()
-                                                        }),
-                                                )
-                                                .into_element()
-                                        })),
-                                )
-                                .child(
-                                    view()
-                                        .flex_1()
-                                        .min_w(px(0.0))
-                                        .p(px(20.0))
-                                        .gap(px(14.0))
-                                        .child(match tab_now {
-                                            0 => connection_section(),
-                                            1 => playback_section(),
-                                            2 => view().gap(px(12.0)).child(data_section()).child(channel_settings::panel()).child(settings_cloud::panel()).into_element(),
-                                            4 => home_shelves::preferences(),
-                                            _ => about_section(),
-                                        })
-                                        .children(demo_mode.then(|| {
-                                            view()
-                                                .p(px(10.0))
-                                                .rounded(px(8.0))
-                                                .bg(demo_tint())
-                                                .child(
-                                                    text("演示模式正在使用本机独立资料；“退出演示”不会删除片单与历史。".to_owned())
-                                                        .text_size(px(11.0))
-                                                        .text_color(accent()),
-                                                )
-                                        })),
-                                ),
-                        )
-                        .child(
-                            view()
-                                .h(px(46.0))
-                                .px(px(18.0))
-                                .flex_row()
-                                .items_center()
-                                .justify_between()
-                                .border_t_1()
-                                .border_t_color(line())
-                                .child(
-                                    text(format!(
-                                        "版本 {} · 资料 {} · 收藏 {} · 历史 {} · 共 {} 份资料",
-                                        env!("CARGO_PKG_VERSION"),
-                                        session.get().profile,
-                                        library.get().favorites.len(),
-                                        library.get().progress.len(),
-                                        state::profile_count()
-                                    ))
-                                    .text_size(px(11.0))
-                                    .text_color(faint())
-                                    .number_of_lines(1),
-                                )
-                                .child(button("完成", Btn::Secondary, || {
-                                    if !state::nav().get().stack.is_empty() {
-                                        state::back();
-                                    } else {
-                                        state::go(Route::Home);
-                                    }
-                                })),
-                        ),
-                )
+                .child(settings_dialog_card(active_tab, false))
                 .into_element(),
         );
     }
@@ -6464,7 +6781,7 @@ fn data_section() -> AnyElement {
     let cache = signal(state::detail_cache_usage());
     panel(
         "本机数据",
-        "收藏、历史与进度按实例和账号分资料保存。",
+        "收藏、历史与进度按实例和账号分资料保存；演示资料单独一份。",
         view()
             .gap(px(11.0))
             .child(button("本机下载与离线播放",Btn::Secondary,||state::go(Route::Offline)))
@@ -6547,8 +6864,91 @@ fn about_section() -> AnyElement {
             .gap(px(9.0))
             .child(info_row("版本", env!("CARGO_PKG_VERSION")))
             .child(info_row("平台", "Windows · NSH"))
-            .child(info_row("播放器", "Media Foundation · Direct2D")),
+            .child(info_row("播放器", "Media Foundation · Direct2D"))
+            .children(crate::visual_preview::official().then(update_controls)),
     )
+}
+
+fn update_controls() -> AnyElement {
+    let busy = signal(false);
+    let status = signal(String::new());
+    let version = signal(None::<String>);
+    view()
+        .gap(px(8.0))
+        .child(button("Windows 下载页", Btn::Secondary, || {
+            spawn(async {
+                let _ = nsh_core::element::open_url(crate::update::DOWNLOADS).await;
+            });
+        }))
+        .children(crate::update::configured().then(|| {
+            button_enabled(
+                "检查更新",
+                Btn::Secondary,
+                move || busy.get(),
+                move || {
+                    busy.set(true);
+                    version.set(None);
+                    status.set("正在验证更新清单…".into());
+                    spawn(async move {
+                        let (tx, rx) = tokio::sync::oneshot::channel();
+                        std::thread::spawn(move || {
+                            let _ = tx.send(crate::update::check());
+                        });
+                        let outcome = rx.await;
+                        busy.set(false);
+                        match outcome {
+                            Ok(Ok(Some(asset))) => {
+                                status.set(format!("可安装 {}", asset.version));
+                                version.set(Some(asset.version));
+                            }
+                            Ok(Ok(None)) => status.set("当前已是最新版本".into()),
+                            Ok(Err(error)) => status.set(format!("无法检查更新：{error}")),
+                            Err(_) => status.set("无法检查更新，请稍后重试".into()),
+                        }
+                    });
+                },
+            )
+        }))
+        .child(dynamic(move || {
+            let Some(next) = version.get() else {
+                return view().into_element();
+            };
+            button_enabled(
+                "安装新版到独立目录",
+                Btn::Primary,
+                move || busy.get(),
+                move || {
+                    busy.set(true);
+                    status.set("正在下载并验证新版…".into());
+                    let next = next.clone();
+                    spawn(async move {
+                        let (tx, rx) = tokio::sync::oneshot::channel();
+                        std::thread::spawn(move || {
+                            let _ = tx.send(crate::update::install(&next));
+                        });
+                        let outcome = rx.await;
+                        busy.set(false);
+                        match outcome {
+                            Ok(Ok(path)) => {
+                                version.set(None);
+                                status.set(format!(
+                                    "新版已安装到 {}。请关闭当前窗口，再打开新版。",
+                                    path.display()
+                                ));
+                                let _ =
+                                    std::process::Command::new("explorer.exe").arg(path).spawn();
+                            }
+                            Ok(Err(error)) => {
+                                status.set(format!("安装失败，当前版本仍可使用：{error}"))
+                            }
+                            Err(_) => status.set("安装未完成，当前版本仍可使用".into()),
+                        }
+                    });
+                },
+            )
+        }))
+        .child(text(move || status.get()).text_color(muted()))
+        .into_element()
 }
 
 fn info_row(label: &'static str, value: &'static str) -> AnyElement {
