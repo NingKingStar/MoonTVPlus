@@ -51,6 +51,8 @@ mod channel_settings;
 pub mod chat_page;
 #[path = "editorial.rs"]
 pub mod editorial;
+#[path = "home_cache.rs"]
+mod home_cache;
 #[path = "home_shelves.rs"]
 mod home_shelves;
 #[path = "live_page.rs"]

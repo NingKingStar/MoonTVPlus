@@ -733,12 +733,16 @@ pub async fn bangumi_calendar(base: &str, token: &str) -> Result<Vec<Day>, ApiEr
 
 fn source_error(what: &str, error: ApiError) -> ApiError {
     match error {
-        ApiError::Http(404) => ApiError::BadResponse(format!(
-            "{what}：这个源不在当前账号的可用列表里（可能被禁用、取消授权或已删除）；刷新源列表后重试"
-        )),
-        ApiError::Http(500) => ApiError::BadResponse(format!(
-            "{what}：源站暂时不可用或返回了异常数据；稍后重试或换一个源"
-        )),
+        ApiError::Http(404) => ApiError::SourceStatus(
+            404,
+            format!(
+                "{what}：这个源不在当前账号的可用列表里（可能被禁用、取消授权或已删除）；刷新源列表后重试"
+            ),
+        ),
+        ApiError::Http(500) => ApiError::SourceStatus(
+            500,
+            format!("{what}：源站暂时不可用或返回了异常数据；稍后重试或换一个源"),
+        ),
         other => other,
     }
 }

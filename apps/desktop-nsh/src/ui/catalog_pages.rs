@@ -1,6 +1,7 @@
 use super::*;
 use crate::discover::MediaKind;
 use crate::ui::widgets::cover_layer;
+use futures_util::{StreamExt, stream};
 
 #[derive(Clone, PartialEq)]
 pub struct CategoryLink {
@@ -16,6 +17,8 @@ pub struct Directory {
     pub entries: Vec<CategoryLink>,
     pub shorts: bool,
     lead: Vec<Work>,
+    pub(super) by_kind: super::home_cache::Rows,
+    channels: crate::catalog_channels::Channels,
     busy: bool,
     incomplete: bool,
 }
@@ -96,8 +99,11 @@ fn links(site: &source_browse::Site, classes: &[source_browse::Category]) -> Vec
 
 fn load_directory() {
     let session = state::session().get_untracked();
+    let channels = state::settings().get_untracked().channels;
     let cache = global::<Directory>();
-    if cache.get_untracked().generation == Some(session.generation) {
+    let same = cache.get_untracked().generation == Some(session.generation)
+        && cache.get_untracked().channels == channels;
+    if same {
         if cache.get_untracked().busy {
             return;
         }
@@ -108,6 +114,7 @@ fn load_directory() {
     } else {
         cache.set(Directory {
             generation: Some(session.generation),
+            channels: channels.clone(),
             busy: session.can_browse(),
             ..Default::default()
         });
@@ -115,36 +122,131 @@ fn load_directory() {
     if !session.can_browse() {
         return;
     }
-    let gen_id = session.generation;
-    let base = session.base.clone();
-    let token = session.token.clone();
-    if session.connected() {
-        state::spawn_global(async move {
-            let result = crate::api::duanju_sites(&base, &token).await;
-            if state::session().get_untracked().generation == gen_id {
-                cache.update(|c| c.shorts = result.is_ok_and(|sites| !sites.is_empty()));
-            }
-        });
+    let owner = session.clone();
+    let config = channels.clone();
+    if owner.connected() {
+        state::spawn_global(load_shorts(owner, config, cache));
     }
     state::spawn_global(async move {
-        let current = || state::session().get_untracked().generation == gen_id;
-        let result = crate::api::source_sites_scoped(&session.base, &session.token, false).await;
+        use super::home_cache as home;
+        let current = || still_current(&session, &channels);
+        let started = std::time::Instant::now();
+        let result = home::request(6, || {
+            crate::api::source_sites_scoped(&session.base, &session.token, false)
+        })
+        .await;
         if !current() {
             return;
         }
-        let mut failed = result.is_err();
-        let mut remaining_pages = 12;
-        for site in result.unwrap_or_default() {
-            let classes =
-                crate::api::source_categories(&session.base, &session.token, &site.key).await;
+        let sites = match result {
+            Ok(sites) => sites,
+            Err(error) => {
+                // Once permissions cannot be confirmed, even previously rendered
+                // cards for this reload must no longer remain visible.
+                cache.update(|c| {
+                    c.lead.clear();
+                    c.entries.clear();
+                    c.by_kind
+                        .retain(|kind, _| matches!(kind.as_str(), "short" | "short-recommended"));
+                    c.busy = false;
+                    c.incomplete = true;
+                });
+                if error.is_auth() && session.connected() {
+                    state::session_expired();
+                }
+                return;
+            }
+        };
+        let allowed = sites.iter().map(|site| site.key.clone()).collect();
+        let key = home::key(
+            &session,
+            &channels,
+            "catalog",
+            sites
+                .iter()
+                .map(|site| (site.key.clone(), site.api.clone())),
+        );
+        let saved = key
+            .as_ref()
+            .map(|key| home::load(key, &allowed))
+            .unwrap_or_default();
+        cache.update(|c| {
+            let permitted = |w: &Work| {
+                w.candidates
+                    .first()
+                    .is_some_and(|v| allowed.contains(&v.source))
+            };
+            c.lead.retain(permitted);
+            c.entries.retain(|entry| allowed.contains(&entry.source));
+            for (kind, cards) in &mut c.by_kind {
+                if !matches!(kind.as_str(), "short" | "short-recommended") {
+                    cards.retain(permitted);
+                }
+            }
+            for (kind, rows) in &saved {
+                if kind == "lead" {
+                    append_unique(&mut c.lead, rows.iter().cloned());
+                } else {
+                    append_cards(
+                        c.by_kind.entry(kind.clone()).or_default(),
+                        rows.iter().cloned(),
+                        6,
+                    );
+                }
+            }
+        });
+        if let Some(cached) = saved.get("lead")
+            && !cached.is_empty()
+        {
+            crate::logbook::event(
+                "home_first_cards",
+                serde_json::json!({
+                    "via":"cache","cards":cached.len(),"ms":started.elapsed().as_millis()
+                }),
+            );
+        }
+        let mut fresh = home::Rows::new();
+        let mut failed = false;
+        let mut denied = false;
+        let mut paged = std::collections::BTreeSet::new();
+        let mut jobs = stream::iter(sites.into_iter().take(32).enumerate())
+            .map(|(index, site)| {
+                let base = &session.base;
+                let token = &session.token;
+                async move {
+                    let classes =
+                        home::request(5, || crate::api::source_categories(base, token, &site.key))
+                            .await;
+                    let classes = match classes {
+                        Ok(classes) => classes,
+                        Err(error) => return Err((site.key, error)),
+                    };
+                    let rows = links(&site, &classes);
+                    // Start a page as soon as this source has classified results.
+                    // Slow classification on a different source does not hold it back.
+                    let early = if index < 8
+                        && let Some(row) = rows.first()
+                    {
+                        Some((row.clone(), initial_page(base, token, row).await))
+                    } else {
+                        None
+                    };
+                    Ok((rows, early))
+                }
+            })
+            .buffer_unordered(6);
+        while let Some(result) = jobs.next().await {
             if !current() {
                 return;
             }
-            let Ok(classes) = classes else {
-                failed = true;
-                continue;
+            let (rows, early) = match result {
+                Ok(result) => result,
+                Err((source, error)) => {
+                    failed = true;
+                    denied |= reject_source(cache, &mut fresh, &source, &error);
+                    continue;
+                }
             };
-            let rows = links(&site, &classes);
             cache.update(|c| {
                 for row in &rows {
                     if !c.entries.contains(row) {
@@ -152,50 +254,52 @@ fn load_directory() {
                     }
                 }
             });
-            if cache.get_untracked().lead.len() >= 10 {
-                continue;
+            if let Some((row, result)) = early {
+                paged.insert((row.source.clone(), row.id.clone()));
+                let (missing, revoked) = apply_page(cache, &mut fresh, &row, result, started);
+                failed |= missing;
+                denied |= revoked;
             }
-            let mut kinds = std::collections::HashSet::new();
-            let (mut diverse, other): (Vec<_>, Vec<_>) =
-                rows.iter().partition(|r| kinds.insert(r.kind.key()));
-            diverse.extend(other);
-            for row in diverse.into_iter().take(4) {
-                for page_number in 1..=2 {
-                    if remaining_pages == 0 || cache.get_untracked().lead.len() >= 10 {
-                        break;
-                    }
-                    remaining_pages -= 1;
-                    let result = tokio::time::timeout(
-                        std::time::Duration::from_secs(7),
-                        crate::api::source_videos(
-                            &session.base,
-                            &session.token,
-                            &row.source,
-                            &row.id,
-                            page_number,
-                        ),
-                    )
-                    .await;
-                    if !current() {
-                        return;
-                    }
-                    match result {
-                        Ok(Ok(page)) => {
-                            let more = page_number < page.page_count;
-                            cache.update(|c| {
-                                let works = page.items.iter().map(browse_work);
-                                append_unique(&mut c.lead, works);
-                            });
-                            if !more {
-                                break;
-                            }
-                        }
-                        _ => {
-                            failed = true;
-                            break;
-                        }
-                    }
+        }
+        let mut per_kind = std::collections::BTreeMap::new();
+        let extra: Vec<_> = cache
+            .get_untracked()
+            .entries
+            .into_iter()
+            .filter(|row| !paged.contains(&(row.source.clone(), row.id.clone())))
+            .filter(|row| fresh.get(row.kind.key()).map_or(0, Vec::len) < 6)
+            .filter(|row| {
+                let count = per_kind.entry(row.kind.key()).or_insert(0);
+                *count += 1;
+                *count <= 2
+            })
+            .collect();
+        let mut jobs = stream::iter(extra)
+            .map(|row| {
+                let base = &session.base;
+                let token = &session.token;
+                async move {
+                    let result = initial_page(base, token, &row).await;
+                    (row, result)
                 }
+            })
+            .buffer_unordered(4);
+        while let Some((row, result)) = jobs.next().await {
+            if !current() {
+                return;
+            }
+            let (missing, revoked) = apply_page(cache, &mut fresh, &row, result, started);
+            failed |= missing;
+            denied |= revoked;
+        }
+        if let Some(key) = key {
+            if denied {
+                home::invalidate(&key);
+            } else if saved
+                .iter()
+                .all(|(kind, old)| fresh.get(kind).map_or(0, Vec::len) >= old.len())
+            {
+                home::save(key, &fresh);
             }
         }
         cache.update(|c| {
@@ -207,19 +311,269 @@ fn load_directory() {
 
 pub fn directory() -> Directory {
     let session = state::session().get();
-    if global::<Directory>().get_untracked().generation != Some(session.generation) {
+    let old = global::<Directory>().get_untracked();
+    if old.generation != Some(session.generation)
+        || old.channels != state::settings().get().channels
+    {
         load_directory();
     }
     global::<Directory>().get()
 }
 
+fn still_current(owner: &state::Session, channels: &crate::catalog_channels::Channels) -> bool {
+    state::session().get_untracked().generation == owner.generation
+        && &state::settings().get_untracked().channels == channels
+}
+
+async fn initial_page(
+    base: &str,
+    token: &str,
+    row: &CategoryLink,
+) -> Result<source_browse::Page, crate::api_transport::ApiError> {
+    super::home_cache::request(5, || {
+        crate::api::source_videos(base, token, &row.source, &row.id, 1)
+    })
+    .await
+}
+
+fn reject_source(
+    cache: Signal<Directory>,
+    fresh: &mut super::home_cache::Rows,
+    source: &str,
+    error: &crate::api_transport::ApiError,
+) -> bool {
+    use crate::api_transport::ApiError;
+    if !matches!(
+        error,
+        ApiError::Unauthorized | ApiError::Forbidden | ApiError::SourceStatus(404, _)
+    ) {
+        return false;
+    }
+    if error.is_auth() && state::session().get_untracked().connected() {
+        state::session_expired();
+    }
+    let keep = |work: &Work| work.candidates.first().is_none_or(|c| c.source != source);
+    cache.update(|c| {
+        c.entries.retain(|entry| entry.source != source);
+        c.lead.retain(keep);
+        for items in c.by_kind.values_mut() {
+            items.retain(keep);
+        }
+    });
+    for items in fresh.values_mut() {
+        items.retain(keep);
+    }
+    true
+}
+
+fn apply_page(
+    cache: Signal<Directory>,
+    fresh: &mut super::home_cache::Rows,
+    row: &CategoryLink,
+    result: Result<source_browse::Page, crate::api_transport::ApiError>,
+    started: std::time::Instant,
+) -> (bool, bool) {
+    let page = match result {
+        Ok(page) => page,
+        Err(error) => return (true, reject_source(cache, fresh, &row.source, &error)),
+    };
+    let works: Vec<_> = page
+        .items
+        .into_iter()
+        .filter_map(|item| source_card(item, &row.source))
+        .collect();
+    if !works.is_empty() && cache.get_untracked().lead.is_empty() {
+        crate::logbook::event(
+            "home_first_cards",
+            serde_json::json!({
+                "via":"network","cards":works.len().min(10),"ms":started.elapsed().as_millis()
+            }),
+        );
+    }
+    let kind = row.kind.key();
+    append_unique(
+        fresh.entry("lead".into()).or_default(),
+        works.iter().cloned(),
+    );
+    append_cards(
+        fresh.entry(kind.into()).or_default(),
+        works.iter().cloned(),
+        6,
+    );
+    cache.update(|c| {
+        append_unique(&mut c.lead, works.iter().cloned());
+        append_cards(c.by_kind.entry(kind.into()).or_default(), works, 6);
+    });
+    (false, false)
+}
+
+fn source_card(mut item: source_browse::Item, source: &str) -> Option<Work> {
+    if !item.source.is_empty() && item.source != source {
+        return None;
+    }
+    item.source = source.to_owned();
+    item.episodes.clear();
+    item.episode_titles.clear();
+    Some(browse_work(&item))
+}
+
+async fn load_shorts(
+    owner: state::Session,
+    channels: crate::catalog_channels::Channels,
+    cache: Signal<Directory>,
+) {
+    use super::home_cache as home;
+    let base = &owner.base;
+    let token = &owner.token;
+    let sites = home::request(5, || crate::api::duanju_sites(base, token)).await;
+    if !still_current(&owner, &channels) {
+        return;
+    }
+    let sites = sites.unwrap_or_default();
+    cache.update(|c| {
+        c.shorts = !sites.is_empty();
+        c.by_kind.remove("short");
+        c.by_kind.remove("short-recommended");
+    });
+    let allowed = sites
+        .iter()
+        .map(|s| s.key.clone())
+        .collect::<std::collections::BTreeSet<_>>();
+    let Some(key) = home::key(
+        &owner,
+        &channels,
+        "short",
+        sites.iter().map(|s| (s.key.clone(), s.api.clone())),
+    ) else {
+        return;
+    };
+    if let Some(recommendation_key) = home::key(
+        &owner,
+        &channels,
+        "short-recommended",
+        sites.iter().map(|s| (s.key.clone(), s.api.clone())),
+    ) {
+        state::spawn_global(load_short_recommendations(
+            owner.clone(),
+            channels.clone(),
+            cache,
+            recommendation_key,
+            allowed.clone(),
+        ));
+    }
+    let saved = home::load(&key, &allowed)
+        .remove("short")
+        .unwrap_or_default();
+    if !saved.is_empty() {
+        cache.update(|c| {
+            c.by_kind.insert("short".into(), saved.clone());
+        });
+    }
+    let mut jobs = stream::iter(sites.into_iter().filter(|s| !s.type_id.is_empty()).take(3))
+        .map(|site| async move {
+            let result = home::request(5, || {
+                crate::api::duanju_videos(base, token, &site.key, &site.type_id, 1)
+            })
+            .await;
+            (site.key, result)
+        })
+        .buffer_unordered(3);
+    let mut fresh = Vec::new();
+    while let Some((source, result)) = jobs.next().await {
+        if !still_current(&owner, &channels) {
+            return;
+        }
+        if let Ok(page) = result {
+            let works: Vec<_> = page
+                .items
+                .into_iter()
+                .filter_map(|item| source_card(item, &source))
+                .collect();
+            append_cards(&mut fresh, works.iter().cloned(), 6);
+            cache.update(|c| append_cards(c.by_kind.entry("short".into()).or_default(), works, 6));
+        }
+    }
+    if fresh.len() >= saved.len() {
+        home::save(key, &[(String::from("short"), fresh)].into());
+    }
+}
+
+async fn load_short_recommendations(
+    owner: state::Session,
+    channels: crate::catalog_channels::Channels,
+    cache: Signal<Directory>,
+    key: String,
+    allowed: std::collections::BTreeSet<String>,
+) {
+    use super::home_cache as home;
+    use crate::api_transport::ApiError;
+    let saved = home::load(&key, &allowed)
+        .remove("short-recommended")
+        .unwrap_or_default();
+    if !saved.is_empty() {
+        cache.update(|c| {
+            c.by_kind.insert("short-recommended".into(), saved);
+        });
+    }
+    let result = home::request(6, || {
+        crate::api::duanju_recommends(&owner.base, &owner.token)
+    })
+    .await;
+    if !still_current(&owner, &channels) {
+        return;
+    }
+    match result {
+        Ok(items) => {
+            let mut fresh = Vec::new();
+            append_cards(
+                &mut fresh,
+                items.into_iter().filter_map(|item| {
+                    let source = item.source.clone();
+                    if allowed.contains(&source) {
+                        source_card(item, &source)
+                    } else {
+                        None
+                    }
+                }),
+                6,
+            );
+            if !fresh.is_empty() {
+                cache.update(|c| {
+                    append_cards(
+                        c.by_kind.entry("short-recommended".into()).or_default(),
+                        fresh.iter().cloned(),
+                        6,
+                    );
+                });
+                home::save(key, &[("short-recommended".into(), fresh)].into());
+            }
+        }
+        Err(
+            ApiError::Forbidden
+            | ApiError::Unauthorized
+            | ApiError::Http(404 | 405 | 501)
+            | ApiError::Unsupported(_),
+        ) => {
+            cache.update(|c| {
+                c.by_kind.remove("short-recommended");
+            });
+            home::invalidate(&key);
+        }
+        Err(_) => {}
+    }
+}
+
 fn append_unique(lead: &mut Vec<Work>, works: impl IntoIterator<Item = Work>) {
+    append_cards(lead, works, 10);
+}
+
+fn append_cards(lead: &mut Vec<Work>, works: impl IntoIterator<Item = Work>, limit: usize) {
     let mut keys: std::collections::HashSet<_> = lead.iter().map(Work::key).collect();
     lead.extend(
         works
             .into_iter()
             .filter(|work| keys.insert(work.key()))
-            .take(10usize.saturating_sub(lead.len())),
+            .take(limit.saturating_sub(lead.len())),
     );
 }
 

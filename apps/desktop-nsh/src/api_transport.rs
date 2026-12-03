@@ -18,6 +18,7 @@ pub enum ApiError {
     Forbidden,
     RateLimited(Option<u64>),
     Http(u16),
+    SourceStatus(u16, String),
     Network(String),
     BadResponse(String),
     Unsupported(String),
@@ -32,6 +33,7 @@ impl ApiError {
             Self::Http(s) => format!("实例返回 HTTP {s}"),
             Self::Network(_) => "网络、TLS 或超时错误，请检查实例后重试".into(),
             Self::BadResponse(s) | Self::Unsupported(s) => s.clone(),
+            Self::SourceStatus(_, message) => message.clone(),
         }
     }
     pub fn is_auth(&self) -> bool {

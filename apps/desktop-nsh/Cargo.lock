@@ -2063,13 +2063,14 @@ dependencies = [
 
 [[package]]
 name = "moontv-native"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "chrono",
  "cpal",
  "encoding_rs",
  "env_logger",
  "flate2",
+ "futures-util",
  "image",
  "log",
  "nsh-core",

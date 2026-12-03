@@ -8,15 +8,17 @@ struct ShelfCache {
 }
 thread_local! {static SHELVES:std::cell::RefCell<ShelfCache>=Default::default();}
 pub(super) fn cache_usage() -> (usize, usize) {
+    let (disk_rows, disk_bytes) = super::home_cache::usage();
     SHELVES.with_borrow(|c| {
         let data = c.shelves.values().flat_map(|(_, items)| items.iter());
-        data.fold((0, 0), |(n, bytes), i| {
+        data.fold((disk_rows, disk_bytes), |(n, bytes), i| {
             (n + 1, bytes + serde_json::to_vec(i).map_or(0, |s| s.len()))
         })
     })
 }
 pub(super) fn clear_cache() {
     SHELVES.with_borrow_mut(|c| c.shelves.clear());
+    super::home_cache::clear();
 }
 pub fn preferences() -> AnyElement {
     panel(
@@ -144,64 +146,54 @@ pub fn connected_page() -> AnyElement {
 }
 
 fn shelf(id: &'static str, label: &'static str) -> AnyElement {
-    let lifecycle = Owner::current();
-    let s = state::session().get_untracked();
+    use crate::api_transport::ApiError;
+    let owner = state::session().get_untracked();
     let channels = state::settings().get_untracked().channels;
     let cached = SHELVES.with_borrow_mut(|c| {
-        if c.generation != s.generation || c.channels != channels {
+        if c.generation != owner.generation || c.channels != channels {
             *c = ShelfCache {
-                generation: s.generation,
-                channels,
+                generation: owner.generation,
+                channels: channels.clone(),
                 ..Default::default()
             };
         }
-        c.shelves
-            .get(id)
-            .filter(|(time, _)| time.elapsed() < std::time::Duration::from_secs(600))
-            .map(|(_, v)| v.clone())
+        c.shelves.get(id).cloned()
     });
-    let should_load = cached.is_none();
-    let rows = signal(cached.unwrap_or_default());
-    let shorts = signal(Vec::<source_browse::Item>::new());
-    let error = signal(String::new());
-    let busy = signal(false);
-
-    let load = move || {
-        if busy.get_untracked() {
-            return;
-        }
-        let owner = state::session().get_untracked();
-        let query = discover::Query::Categories {
-            kind: if id == "movie" { "movie" } else { "tv" },
-            category: if id == "movie" { "热门" } else { id }.into(),
-            type_: if id == "movie" { "全部" } else { id }.into(),
-            start: 0,
-            limit: 6,
-        };
-        busy.set(true);
-        error.set(String::new());
-        lifecycle.run(|| {
-            spawn(async move {
-                let channels = state::settings().get_untracked().channels;
-                let result = match id {
-                    "short" => crate::api::duanju_recommends(&owner.base, &owner.token)
-                        .await
-                        .map(|mut v| {
-                            v.truncate(6);
-                            if state::session().get_untracked().generation == owner.generation {
-                                shorts.set(v);
-                            }
-                            Vec::new()
-                        }),
+    let rows = signal(
+        cached
+            .as_ref()
+            .map(|(_, rows)| rows.clone())
+            .unwrap_or_default(),
+    );
+    let should_load =
+        id != "short" && cached.is_none_or(|(time, _)| time.elapsed().as_secs() >= 600);
+    if should_load {
+        spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+            let query = discover::Query::Categories {
+                kind: if id == "movie" { "movie" } else { "tv" },
+                category: if id == "movie" { "热门" } else { id }.into(),
+                type_: if id == "movie" { "全部" } else { id }.into(),
+                start: 0,
+                limit: 6,
+            };
+            let current = || {
+                state::session().get_untracked().generation == owner.generation
+                    && state::settings().get_untracked().channels == channels
+            };
+            if !current() {
+                return;
+            }
+            let answer = super::home_cache::request(7, || async {
+                match id {
                     "upcoming" => super::editorial::upcoming(&owner.base, &owner.token).await,
                     "anime" => {
                         crate::catalog_channels::calendar(&owner.base, &owner.token, &channels)
                             .await
                             .map(|days| {
                                 days.into_iter()
-                                    .find(|d| d.en.eq_ignore_ascii_case(discover::today()))
-                                    .map(|d| d.items)
-                                    .unwrap_or_default()
+                                    .find(|day| day.en.eq_ignore_ascii_case(discover::today()))
+                                    .map_or_else(Vec::new, |day| day.items)
                             })
                     }
                     _ => {
@@ -213,65 +205,57 @@ fn shelf(id: &'static str, label: &'static str) -> AnyElement {
                         )
                         .await
                     }
-                };
-                if state::session().get_untracked().generation != owner.generation {
-                    return;
-                }
-                busy.set(false);
-                match result {
-                    Ok(mut items) => {
-                        items.truncate(6);
-
-                        if id != "short" {
-                            SHELVES.with_borrow_mut(|c| {
-                                if c.generation == owner.generation && c.channels == channels {
-                                    c.shelves
-                                        .insert(id, (std::time::Instant::now(), items.clone()));
-                                }
-                            });
-                        }
-                        rows.set(items);
-                    }
-                    Err(e) if e.is_auth() => state::session_expired(),
-                    Err(e) => error.set(e.message()),
                 }
             })
+            .await;
+            if !current() {
+                return;
+            }
+            match answer {
+                Ok(mut items) if !items.is_empty() => {
+                    items.truncate(6);
+                    SHELVES.with_borrow_mut(|c| {
+                        if c.generation == owner.generation && c.channels == channels {
+                            c.shelves
+                                .insert(id, (std::time::Instant::now(), items.clone()));
+                        }
+                    });
+                    rows.set(items);
+                }
+                Err(error) => {
+                    let reason = match error {
+                        ApiError::Http(404 | 405 | 501) | ApiError::Unsupported(_) => "unavailable",
+                        ApiError::Forbidden | ApiError::Unauthorized => "access",
+                        _ => "temporary",
+                    };
+                    if reason != "temporary" {
+                        SHELVES.with_borrow_mut(|c| {
+                            c.shelves.remove(id);
+                        });
+                        rows.set(Vec::new());
+                    }
+                    crate::logbook::event(
+                        "home_shelf_skipped",
+                        serde_json::json!({"shelf":id,"reason":reason}),
+                    );
+                }
+                Ok(_) => {
+                    crate::logbook::event(
+                        "home_shelf_skipped",
+                        serde_json::json!({"shelf":id,"reason":"empty"}),
+                    );
+                }
+            }
         });
-    };
-    if should_load {
-        load();
     }
+
     let columns = columns(182.0, 6);
-    view()
-        .gap(px(10.0))
-        .child(section_header(
-            label,
-            None,
-            Some(button_enabled("刷新", Btn::Ghost, move || busy.get(), load)),
-        ))
-        .child(dynamic(move || {
-            if id == "short" && !shorts.get().is_empty() {
-                return view()
-                    .grid()
-                    .grid_cols(columns.get())
-                    .gap(px(12.0))
-                    .children(shorts.get().into_iter().map(|item| browse_card(item, true)))
-                    .into_element();
-            }
-            let items = rows.get();
-            if items.is_empty() {
-                let message = if busy.get() {
-                    "正在读取推荐…".into()
-                } else if !error.get().is_empty() {
-                    error.get()
-                } else {
-                    "此栏目暂无作品".into()
-                };
-                return text(message).text_color(muted()).into_element();
-            }
-            view()
+    dynamic(move || {
+        let items = rows.get();
+        if !items.is_empty() {
+            return view()
                 .gap(px(10.0))
-                .children((!error.get().is_empty()).then(|| text(error.get()).text_color(danger())))
+                .child(section_header(label, None, None))
                 .child(
                     view()
                         .grid()
@@ -279,7 +263,56 @@ fn shelf(id: &'static str, label: &'static str) -> AnyElement {
                         .gap(px(12.0))
                         .children(items.iter().map(discover_card)),
                 )
+                .into_element();
+        }
+        let mut fallback_label = match id {
+            "movie" => "片库电影",
+            "tv" => "片库剧集",
+            "show" => "片库综艺",
+            "anime" => "片库动漫",
+            "short" => "片库短剧",
+            _ => return view().into_element(),
+        };
+        let mut data = catalog_pages::directory();
+        let mut fallback = data.by_kind.remove(id).unwrap_or_default();
+        if id == "short"
+            && let Some(recommended) = data.by_kind.remove("short-recommended")
+            && !recommended.is_empty()
+        {
+            fallback = recommended;
+            fallback_label = label;
+        }
+        if fallback.is_empty() {
+            return view().into_element();
+        }
+        let cards = if id == "short" {
+            view()
+                .grid()
+                .grid_cols(columns.get())
+                .gap(px(12.0))
+                .children(fallback.into_iter().filter_map(|work| {
+                    let candidate = work.candidates.into_iter().next()?;
+                    Some(browse_card(
+                        source_browse::Item {
+                            source: candidate.source,
+                            id: candidate.id,
+                            source_name: candidate.source_name,
+                            title: work.title,
+                            year: work.year,
+                            poster: work.poster,
+                            ..Default::default()
+                        },
+                        true,
+                    ))
+                }))
                 .into_element()
-        }))
-        .into_element()
+        } else {
+            works_grid(fallback, 182.0, 6, false)
+        };
+        view()
+            .gap(px(10.0))
+            .child(section_header(fallback_label, None, None))
+            .child(cards)
+            .into_element()
+    })
 }
