@@ -34,3 +34,7 @@ export async function fetchDoubanData<T>(url: string): Promise<T> {
     throw error;
   }
 }
+
+export function doubanRecommendationUrl(kind: string, params: URLSearchParams) {
+  return `https://m.douban.com/rexxar/api/v2/${kind}/recommend?${params}`;
+}

@@ -18,6 +18,7 @@ import {
   setLastGlobalLiveRefreshTime,
 } from '@/lib/live';
 import { SearchResult } from '@/lib/types';
+import { accountHeroSnapshotStatus, refreshHeroChart } from '@/lib/home-hero-ranking';
 
 export const runtime = 'nodejs';
 
@@ -29,7 +30,6 @@ export async function GET(
   request: NextRequest,
   { params }: { params: { password: string } }
 ) {
-  console.log(request.url);
 
   const cronPassword = process.env.CRON_PASSWORD;
   if (!cronPassword) {
@@ -49,6 +49,19 @@ export async function GET(
       { success: false, message: 'Unauthorized' },
       { status: 401 }
     );
+  }
+
+  const query = request.nextUrl.searchParams;
+  if (query.get('scope') === 'hero' || query.get('job') === 'home-hero') {
+    const headers = { 'Cache-Control': 'private, no-store' };
+    try {
+      await refreshHeroChart();
+      const snapshot = await accountHeroSnapshotStatus();
+      const current = snapshot.day === new Date().toISOString().slice(0, 10);
+      return NextResponse.json({ current, ...snapshot }, { status: current ? 200 : 503, headers });
+    } catch {
+      return NextResponse.json({ current: false, error: 'Hero chart refresh failed' }, { status: 503, headers });
+    }
   }
 
   // 检查冷却时间
@@ -119,6 +132,7 @@ async function cronJob() {
 
   // 其余任务并行执行
   await Promise.all([
+    refreshHeroChart().catch(() => console.warn('[cron] Hero chart refresh failed')),
     refreshAllLiveChannels(),
     refreshRecordAndFavorites(),
   ]);

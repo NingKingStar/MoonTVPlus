@@ -1,4 +1,7 @@
 export interface AdminConfig {
+  HomeHeroBanners?: import('./home-hero.types').HeroItem[];
+  HomeHeroAutoFill?: boolean;
+  HomeHeroAutoPublish?: boolean;
   ConfigSubscribtion: {
     URL: string;
     AutoUpdate: boolean;

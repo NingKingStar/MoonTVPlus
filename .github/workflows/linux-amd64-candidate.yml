@@ -1,0 +1,114 @@
+name: Build Linux amd64 candidate
+
+on:
+  workflow_dispatch:
+    inputs:
+      reviewed_sha:
+        description: Full SHA of the reviewed commit on main
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      REVIEWED_SHA: ${{ inputs.reviewed_sha }}
+      IMAGE: moontvplus-candidate:${{ github.sha }}
+      ARCHIVE: moontvplus-linux-amd64.tar.gz
+    steps:
+      - name: Check reviewed source
+        shell: bash
+        run: |
+          [[ "$GITHUB_REF" == refs/heads/main ]]
+          [[ "$REVIEWED_SHA" =~ ^[0-9a-f]{40}$ && "$REVIEWED_SHA" == "$GITHUB_SHA" ]]
+          [[ "$(uname -m)" == x86_64 ]]
+          printf 'OUTPUT_DIR=%s/moontv-candidate\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
+
+      - name: Check out the reviewed commit
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Build and export a Docker image archive
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = "$REVIEWED_SHA"
+          test -z "$(git status --porcelain)"
+          mkdir -p "$OUTPUT_DIR" "$RUNNER_TEMP/moontv-context"
+          git archive --format=tar --output="$RUNNER_TEMP/moontv-source.tar" "$REVIEWED_SHA"
+          tar -xf "$RUNNER_TEMP/moontv-source.tar" -C "$RUNNER_TEMP/moontv-context"
+          docker buildx build --platform linux/amd64 --load --progress plain \
+            --tag "$IMAGE" --label "org.opencontainers.image.revision=$REVIEWED_SHA" \
+            --metadata-file "$OUTPUT_DIR/build-metadata.json" \
+            "$RUNNER_TEMP/moontv-context" 2>&1 | tee "$OUTPUT_DIR/build.log"
+          docker image save "$IMAGE" | gzip -n > "$OUTPUT_DIR/$ARCHIVE"
+          (cd "$OUTPUT_DIR" && sha256sum "$ARCHIVE" > SHA256SUMS)
+
+      - name: Load the archive and smoke-test it on an isolated Docker network
+        shell: bash
+        run: |
+          (cd "$OUTPUT_DIR" && sha256sum --check SHA256SUMS)
+          built_id="$(docker image inspect --format '{{.Id}}' "$IMAGE")"
+          docker image rm "$IMAGE"
+          docker image load --input "$OUTPUT_DIR/$ARCHIVE"
+          test "$(docker image inspect --format '{{.Id}}' "$IMAGE")" = "$built_id"
+          test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$IMAGE")" = linux/amd64
+          test "$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$IMAGE")" = "$REVIEWED_SHA"
+          bash scripts/ci/smoke-linux-candidate.sh "$IMAGE" "$OUTPUT_DIR" 2>&1 | tee "$OUTPUT_DIR/smoke.log"
+
+      - name: Record build provenance and seal output
+        shell: bash
+        run: |
+          jq -n \
+            --arg repository "$GITHUB_REPOSITORY" \
+            --arg commit "$REVIEWED_SHA" \
+            --arg tree "$(git rev-parse 'HEAD^{tree}')" \
+            --arg workflow_commit "$GITHUB_WORKFLOW_SHA" \
+            --arg run "$GITHUB_RUN_ID" --arg attempt "$GITHUB_RUN_ATTEMPT" \
+            --arg platform linux/amd64 \
+            --arg image "$IMAGE" --arg image_id "$(docker image inspect --format '{{.Id}}' "$IMAGE")" \
+            --arg archive "$ARCHIVE" --arg archive_sha256 "$(cut -d ' ' -f 1 "$OUTPUT_DIR/SHA256SUMS")" \
+            --arg source_sha256 "$(sha256sum "$RUNNER_TEMP/moontv-source.tar" | cut -d ' ' -f 1)" \
+            --arg base "$(awk '/^FROM node:/ {print $2; exit}' Dockerfile)" \
+            --arg dockerfile_sha256 "$(sha256sum Dockerfile | cut -d ' ' -f 1)" \
+            --arg lockfile_sha256 "$(sha256sum pnpm-lock.yaml | cut -d ' ' -f 1)" \
+            --arg package_manager "$(jq -r .packageManager package.json)" \
+            --arg docker "$(docker version --format '{{.Server.Version}}')" \
+            --arg buildx "$(docker buildx version)" --arg runner_image "${ImageVersion:-unknown}" \
+            '{repository:$repository, commit:$commit, tree:$tree, workflow_commit:$workflow_commit,
+              run_id:$run, run_attempt:$attempt, platform:$platform, image:$image, image_id:$image_id,
+              archive:$archive, archive_sha256:$archive_sha256, source_sha256:$source_sha256, base:$base,
+              dockerfile_sha256:$dockerfile_sha256, lockfile_sha256:$lockfile_sha256, package_manager:$package_manager,
+              docker:$docker, buildx:$buildx, runner_image:$runner_image, smoke:"passed"}' > "$OUTPUT_DIR/provenance.json"
+          (cd "$OUTPUT_DIR" && sha256sum provenance.json build-metadata.json smoke.log >> SHA256SUMS)
+
+      - name: Upload the verified candidate
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: moontvplus-linux-amd64-${{ github.sha }}-${{ github.run_attempt }}
+          path: |
+            ${{ env.OUTPUT_DIR }}/${{ env.ARCHIVE }}
+            ${{ env.OUTPUT_DIR }}/SHA256SUMS
+            ${{ env.OUTPUT_DIR }}/provenance.json
+            ${{ env.OUTPUT_DIR }}/build-metadata.json
+            ${{ env.OUTPUT_DIR }}/smoke.log
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload build diagnostics
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: linux-amd64-diagnostics-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ env.OUTPUT_DIR }}/build.log
+            ${{ env.OUTPUT_DIR }}/smoke.log
+            ${{ env.OUTPUT_DIR }}/container-*.log
+          if-no-files-found: ignore
+          retention-days: 14

@@ -29,6 +29,7 @@ function normalizeLiveRefreshIntervalHours(
 }
 
 export interface ApiSite {
+  weight?: number;
   key: string;
   api: string;
   name: string;

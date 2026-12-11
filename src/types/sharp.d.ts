@@ -18,10 +18,12 @@ declare module 'sharp' {
   }
 
   interface Metadata {
+    format?: string;
     hasAlpha?: boolean;
   }
 
   interface Sharp {
+    webp(): Sharp;
     rotate(): Sharp;
     resize(options?: ResizeOptions): Sharp;
     png(options?: PngOptions): Sharp;
@@ -31,6 +33,7 @@ declare module 'sharp' {
   }
 
   interface SharpOptions {
+    limitInputPixels?: number;
     failOn?: string;
   }
 

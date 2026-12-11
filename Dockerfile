@@ -1,24 +1,20 @@
-# ---- 第 1 阶段：安装依赖 ----
-FROM node:24-alpine AS deps
+# Keep the multi-platform base fixed for the amd64 and arm64 builds.
+FROM node:24-alpine@sha256:0b019592717d952c939500c73f855a8441f7b6d0b9ad4b4cdcaf086c7de477c4 AS base
+RUN corepack enable
 
-# 启用 corepack 并激活 pnpm（Node20 默认提供 corepack）
-RUN corepack enable && corepack prepare pnpm@latest --activate
+# ---- 第 1 阶段：安装依赖 ----
+FROM base AS deps
 
 WORKDIR /app
 
-# 仅复制依赖清单，提高构建缓存利用率
-COPY package.json pnpm-lock.yaml ./
+# Corepack reads the pnpm version from package.json.
+COPY package.json pnpm-lock.yaml pnpm-workspace.yaml .npmrc ./
 
 # 安装所有依赖（含 devDependencies，后续会裁剪）
 RUN pnpm install --frozen-lockfile
 
 # ---- 第 2 阶段：构建项目 ----
-FROM node:24-alpine AS builder
-RUN corepack enable && corepack prepare pnpm@latest --activate
-WORKDIR /app
-
-# 复制依赖
-COPY --from=deps /app/node_modules ./node_modules
+FROM deps AS builder
 # 复制全部源代码
 COPY . .
 
@@ -32,10 +28,7 @@ RUN pnpm run build
 RUN pnpm deploy --filter=. --prod --legacy /tmp/prod-deps
 
 # ---- 第 3 阶段：生成运行时镜像 ----
-FROM node:24-alpine AS runner
-
-# 启用 corepack 并激活 pnpm（用于安装额外依赖）
-RUN corepack enable && corepack prepare pnpm@latest --activate
+FROM base AS runner
 
 # 安装 su-exec，用于在 entrypoint 中降权运行
 RUN apk add --no-cache su-exec

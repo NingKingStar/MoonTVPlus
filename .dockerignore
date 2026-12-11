@@ -1,5 +1,15 @@
 .env
+.env.*
 .env*.local
+.git/
+.agents/
+.cindy-worktrees/
+.data/
+.next/
+.open-next/
+node_modules/
+artifacts/
+local-delivery/
 public/screenshot1.png
 public/screenshot2.png
 public/screenshot3.png
