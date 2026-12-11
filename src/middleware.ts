@@ -7,6 +7,10 @@ import { getAuthInfoFromCookie } from '@/lib/auth';
 import { TOKEN_CONFIG } from '@/lib/refresh-token';
 import { isTVModeEnabled, resolveLoginPath } from '@/lib/tv-mode';
 
+function isPrivateHeroRoute(pathname: string) {
+  return pathname === '/api/home-hero/account' || pathname === '/api/home-hero/play';
+}
+
 export async function middleware(request: NextRequest) {
   const { pathname } = request.nextUrl;
   if (request.method === 'GET' && (pathname === '/api/home-hero' || /^\/api\/home-hero\/image\/[a-f0-9]{64}$/.test(pathname))) return NextResponse.next();
@@ -26,7 +30,7 @@ export async function middleware(request: NextRequest) {
   const storageType = process.env.NEXT_PUBLIC_STORAGE_TYPE || 'localstorage';
 
   if (!process.env.PASSWORD) {
-    if (pathname === '/api/home-hero/account') return handleAuthFailure(request, pathname);
+    if (isPrivateHeroRoute(pathname)) return handleAuthFailure(request, pathname);
     // 如果未配置密码，重定向到警告页面
     const warningUrl = new URL('/warning', request.url);
     return warningUrl.pathname === pathname ? NextResponse.next() : NextResponse.redirect(warningUrl);
@@ -75,7 +79,7 @@ export async function middleware(request: NextRequest) {
     console.log(`Access token expired for ${authInfo.username}`);
     // 对于 API 请求，返回 401，让前端拦截器刷新并重试
     if (pathname.startsWith('/api')) {
-      return pathname === '/api/home-hero/account'
+      return isPrivateHeroRoute(pathname)
         ? handleAuthFailure(request, pathname)
         : new NextResponse('Access token expired', { status: 401 });
     }
@@ -161,7 +165,7 @@ function handleAuthFailure(
 ): NextResponse {
   // 如果是 API 路由，返回 401 状态码
   if (pathname.startsWith('/api')) {
-    return new NextResponse('Unauthorized', { status: 401, headers: pathname === '/api/home-hero/account' ? { 'Cache-Control': 'private, no-store' } : undefined });
+    return new NextResponse('Unauthorized', { status: 401, headers: isPrivateHeroRoute(pathname) ? { 'Cache-Control': 'private, no-store' } : undefined });
   }
 
   // TV 端页面未授权时进入电视扫码登录页
