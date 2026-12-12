@@ -1,19 +1,21 @@
-﻿import { mkdir, readFile, rename, writeFile } from 'fs/promises';
+﻿import { randomUUID } from 'crypto';
+import { mkdir, readFile, rename, writeFile } from 'fs/promises';
 import path from 'path';
-import { randomUUID } from 'crypto';
 
-import { getAvailableApiSites, getConfig } from './config';
 import {
   cc0CatalogEnabled,
   cc0IndexPath,
   cc0Works,
   readCC0Index,
 } from './cc0-catalog';
-import { fetchWikidataWork } from './wikidata-works';
+import { getAvailableApiSites, getConfig } from './config';
 import { doubanRecommendationUrl, fetchDoubanData } from './douban';
-import { heroDir, readHero } from './home-hero';
+import { digest, heroDir, readHero } from './home-hero';
 import type { HeroItem } from './home-hero.types';
+import { heroPreflight } from './home-hero-preflight';
 import { parseJsonLosslessIntegers } from './json';
+import { publicImageUrl } from './public-work';
+import { fetchWikidataWork } from './wikidata-works';
 import { yellowWords } from './yellow';
 
 interface Rank {
@@ -143,7 +145,8 @@ export function rotateChart(
   previous: HeroItem[],
   preview: HeroItem[],
   limit: number,
-  hasPublished = previous.length > 0
+  hasPublished = previous.length > 0,
+  changes = 2
 ) {
   if (!hasPublished) return preview.slice(0, limit);
   const preferred = preview.slice(0, limit);
@@ -152,7 +155,7 @@ export function rotateChart(
   const currentKeys = new Set(current.map(identity));
   const incoming = preferred
     .filter((row) => !currentKeys.has(identity(row)))
-    .slice(0, 2);
+    .slice(0, changes);
   return current
     .map((row) =>
       preferredKeys.has(identity(row)) ? row : incoming.shift() ?? row
@@ -422,6 +425,7 @@ async function refresh() {
   const previous = publicSnapshot;
   if (!previous.catalog && previous.day === day) return;
   const allowed = publicHeroSources();
+  const preflight = heroPreflight();
   const sites = (await getAvailableApiSites()).filter((site) =>
     allowed.has(site.key)
   );
@@ -576,6 +580,11 @@ async function refresh() {
     items.filter((item) => !item.source || sourceKeys.has(item.source));
   const occupied = new Set(visibleManual(doc.items).map(identity));
   const preview: Suggestion[] = [];
+  const remoteSlots = publicSnapshot.published
+    .slice(0, 6)
+    .filter(
+      (item) => sourceKeys.has(item.source) && publicImageUrl(item.cover_url)
+    ).length;
   const yesterday = new Date(Date.parse(day) - 86400000)
     .toISOString()
     .slice(0, 10);
@@ -589,11 +598,13 @@ async function refresh() {
         catalog.has(normalizeHeroTitle(rank.title))
     )
     .map((rank) => {
-      const year = Math.max(
-        ...(catalog.get(normalizeHeroTitle(rank.title)) || []).map((entry) =>
-          Number(entry.row.vod_year)
-        )
-      );
+      const year =
+        (preflight && Number(rank.year)) ||
+        Math.max(
+          ...(catalog.get(normalizeHeroTitle(rank.title)) || []).map((entry) =>
+            Number(entry.row.vod_year)
+          )
+        );
       const age = Math.max(0, Number(day.slice(0, 4)) - year);
       return { ...rank, score: rank.score + Math.max(-140, 28 - age * 14) };
     })
@@ -611,8 +622,16 @@ async function refresh() {
         const cover = apiKey
           ? await findCover(rank, year, apiKey).catch(() => '')
           : '';
-        return eligible.flatMap(({ row, source }): Suggestion[] => {
-          const fallback = authorizedPoster(row.vod_pic);
+        // Targeted CMS searches finish out of order. Keep configured source
+        // priority for both the first attempt and the exact-work fallback.
+        if (preflight)
+          eligible.sort(
+            (a, b) =>
+              sites.findIndex((site) => site.key === a.source) -
+              sites.findIndex((site) => site.key === b.source)
+          );
+        const choices = eligible.flatMap(({ row, source }): Suggestion[] => {
+          const fallback = publicImageUrl(row.vod_pic);
           if (!cover && !fallback) return [];
           return [
             {
@@ -621,8 +640,8 @@ async function refresh() {
                 year,
                 source,
                 id: String(row.vod_id),
-                cover_url: cover || fallback,
-                image_fit: cover ? 'backdrop' : 'poster',
+                cover_url: preflight ? fallback : cover || fallback,
+                image_fit: cover && !preflight ? 'backdrop' : 'poster',
                 kind:
                   rank.anime ||
                   animeWorks.has(
@@ -640,12 +659,41 @@ async function refresh() {
             },
           ];
         });
+        return { choices, cover };
       })
     );
-    for (const matches of candidates) {
-      if (!matches?.length || occupied.has(identity(matches[0].item))) continue;
-      occupied.add(identity(matches[0].item));
-      preview.push(...matches);
+    for (const candidate of candidates) {
+      if (!candidate?.choices.length) continue;
+      const { choices, cover } = candidate;
+      const key = identity(choices[0].item);
+      if (occupied.has(key)) continue;
+      if (preflight) {
+        const urls = choices.flatMap((row) =>
+          row.item.cover_url
+            ? [{ row, href: row.item.cover_url, poster: true }]
+            : []
+        );
+        if (cover)
+          urls.unshift({ row: choices[0], href: cover, poster: false });
+        const selected = await preflight(
+          urls,
+          remoteSlots,
+          workKey(choices[0].item)
+        );
+        if (!selected) continue;
+        const { row, poster } = selected.choice;
+        preview.push({
+          ...row,
+          item: {
+            ...row.item,
+            cover_url: selected.cover,
+            image_fit: poster ? 'poster' : 'backdrop',
+          },
+        });
+      } else {
+        preview.push(...choices);
+      }
+      occupied.add(key);
     }
   }
   if (!preview.length) return;
@@ -664,12 +712,65 @@ async function refresh() {
     publishedDay: publicSnapshot.publishedDay,
   };
   if (latest.autoPublish && publicSnapshot.publishedDay !== day) {
-    snapshot.published = rotateChart(
-      publicSnapshot.published.filter(keep),
-      balancedHero(preview.map((row) => row.item).filter(keep), limit, pins),
+    const current = publicSnapshot.published.filter(keep);
+    const preferred = balancedHero(
+      preview.map((row) => row.item).filter(keep),
       limit,
-      !!publicSnapshot.publishedDay
+      pins
     );
+    const retained: HeroItem[] = [];
+    let changes = 2;
+    if (preflight) {
+      // Rotation keeps old objects by title. Refresh the artwork in place only
+      // for the same year, and never carry an unchecked remote URL forward.
+      for (const item of current.slice(0, limit)) {
+        const fresh = preview.find(
+          ({ item: next }) =>
+            identity(item) === identity(next) &&
+            item.year === next.year &&
+            keep(next)
+        );
+        if (fresh) {
+          retained.push(fresh.item);
+          continue;
+        }
+        // A different year is an incoming work and consumes a rotation slot.
+        const remake = preferred.find(
+          (next) => identity(next) === identity(item)
+        );
+        if (remake && changes) {
+          retained.push(remake);
+          changes--;
+          continue;
+        }
+        if (await intactCover(item)) {
+          retained.push(item);
+          continue;
+        }
+        const href = publicImageUrl(item.cover_url);
+        if (!href) continue;
+        const migrated = await preflight(
+          [{ href, poster: item.image_fit === 'poster' }],
+          0,
+          workKey(item)
+        );
+        if (migrated) retained.push({ ...item, cover_url: migrated.cover });
+      }
+    }
+    snapshot.published = rotateChart(
+      preflight ? retained : current,
+      preferred,
+      limit,
+      !!publicSnapshot.publishedDay || (!!preflight && current.length > 0),
+      changes
+    );
+    // A partial preflight must not shrink a visible chart, including on
+    // migration from remote URLs. Leave the day unchanged so cron can retry.
+    if (
+      preflight &&
+      snapshot.published.length < Math.min(current.length, limit)
+    )
+      return;
     snapshot.publishedDay = day;
   }
   await writeSnapshot(snapshotPath(), snapshot);
@@ -682,18 +783,15 @@ async function writeSnapshot(destination: string, snapshot: unknown) {
   await rename(staging, destination);
 }
 
-function authorizedPoster(value: unknown) {
-  if (typeof value !== 'string' || value.length > 2048) return '';
-  try {
-    const url = new URL(value);
-    return url.protocol === 'https:' &&
-      !url.username &&
-      !url.password &&
-      !url.search &&
-      !url.hash
-      ? url.href
-      : '';
-  } catch {
-    return '';
-  }
+function workKey(item: HeroItem) {
+  return JSON.stringify([identity(item), item.year]);
+}
+
+async function intactCover(item: HeroItem) {
+  const id = /^\/api\/home-hero\/image\/([a-f0-9]{64})$/.exec(
+    item.cover_url
+  )?.[1];
+  if (!id) return false;
+  const bytes = await readFile(path.join(heroDir, id)).catch(() => null);
+  return !!bytes && digest(bytes) === id;
 }

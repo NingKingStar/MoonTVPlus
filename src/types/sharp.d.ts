@@ -1,5 +1,6 @@
 declare module 'sharp' {
   interface ResizeOptions {
+    fit?: 'inside' | 'cover' | 'contain' | 'fill' | 'outside';
     width?: number;
     height?: number;
     withoutEnlargement?: boolean;
